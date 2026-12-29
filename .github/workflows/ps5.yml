@@ -1,0 +1,183 @@
+# The PS5 title (the store version: no game code, no game files), from public pinned sources only (ps5/deps.lock).
+# The two long parts - the Vulkan driver and the compiler the console runs - are jobs of their own, kept in the cache:
+# a change to the runtime then builds the title alone. Nothing is published: the zip is an artifact of the run.
+name: ps5
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ps5/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ps5-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SDK_REVISION: fdb2763789a50a4fcc9a98dcae13f5e336c6a1ee
+  MESA_REVISION: f10c4bac9b71c45a4c794ecc3c227eb6f6a56361
+  RADV_RECIPE_REVISION: a5f0b29e31153afa13d6462481fb651cfaac650a
+  RADV_VULKAN_REVISION: 2cf759774168c9f99e9af1b1d87934fb98d8229e
+  RADV_CACHE: ps5-radv-1
+  LLVM_CACHE: ps5-llvm-18.1.8-1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  radv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: odyssey
+      - name: Driver cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: odyssey/.deps/ps5/radv
+          key: ${{ env.RADV_CACHE }}-${{ env.MESA_REVISION }}-${{ env.RADV_RECIPE_REVISION }}-${{ env.SDK_REVISION }}
+      - name: Packages
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends bison flex build-essential cmake gettext pkg-config rsync \
+            unzip wget xz-utils clang-19 lld-19 llvm-19-dev libclang-19-dev libclang-cpp19-dev libclang-rt-19-dev \
+            libclc-19 libclc-19-dev libllvmspirvlib-19-dev glslang-tools spirv-headers spirv-tools libdrm-dev \
+            libelf-dev libexpat1-dev libzstd-dev zlib1g-dev python3-venv
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q meson==1.9.1 ninja==1.13.0 Mako==1.3.10 MarkupSafe==3.0.3 \
+            PyYAML==6.0.2 packaging==25.0 ply==3.11
+      - name: Sources
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          fetch() {
+            git init -q "$2" && git -C "$2" remote add origin "https://github.com/$1"
+            git -C "$2" fetch -q --depth 1 origin "$3" && git -C "$2" checkout -q FETCH_HEAD
+          }
+          fetch bizkut/ps5-forever-sdk forever/PS5_PayloadSDK "$SDK_REVISION"
+          fetch bizkut/ps5-forever-mesa src/PS5_Mesa "$MESA_REVISION"
+          fetch bizkut/ps5-forever-vulkan src/PS5_Vulkan "$RADV_VULKAN_REVISION"
+          fetch bizkut/ps5-forever src/ps5-proton/ps5-wow "$RADV_RECIPE_REVISION"
+      - name: RADV
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          export PATH="$RUNNER_TEMP/venv/bin:/usr/lib/llvm-19/bin:$PATH" LLVM_CONFIG=/usr/bin/llvm-config-19 PS5_CLANG=/usr/bin/clang-19
+          sdk=$(bash odyssey/ps5/tools/setup-deps.sh)
+          export PS5_PAYLOAD_SDK="$sdk" PS5_RADV_SDK_MAP="$sdk"
+          mkdir -p src/PS5_Vulkan/.deps/native
+          ln -s "$sdk" src/PS5_Vulkan/.deps/native/ps5-payload-sdk
+          chmod +x odyssey/ps5/tools/meson-radv.sh
+          export MESON="$GITHUB_WORKSPACE/odyssey/ps5/tools/meson-radv.sh"
+          export PS5_RADV_REVISION="$MESA_REVISION" PS5_RADV_INSTALL="$RUNNER_TEMP/radv"
+          python3 src/ps5-proton/ps5-wow/ps5/radv/build-radv.py
+          out=odyssey/.deps/ps5/radv
+          mkdir -p "$out"
+          cp "$RUNNER_TEMP/radv/lib/libvulkan_radeon.ps5.a" "$out/"
+          cp -r "$RUNNER_TEMP/radv/include" "$out/"
+          # (not refused when it differs from ps5/deps.lock: another clang gives other bytes from the same source)
+          echo "archive: $(sha256sum "$out/libvulkan_radeon.ps5.a")"
+          grep '^radv-archive' odyssey/ps5/deps.lock
+
+  llvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: odyssey
+      - name: Compiler cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: odyssey/build/ps5/llvm
+          key: ${{ env.LLVM_CACHE }}-${{ env.SDK_REVISION }}-${{ hashFiles('odyssey/ps5/tools/build-llvm-ps5.sh', 'odyssey/ps5/patches/llvm-18-*') }}
+      - name: LLVM 18 for the console
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-18 lld-18 llvm-18-dev libclang-rt-18-dev cmake \
+            ninja-build unzip wget rsync
+          git init -q forever/PS5_PayloadSDK
+          git -C forever/PS5_PayloadSDK fetch -q --depth 1 https://github.com/bizkut/ps5-forever-sdk "$SDK_REVISION"
+          export LLVM_CONFIG=/usr/bin/llvm-config-18 PS5_CLANG=/usr/bin/clang-18 LLVM_HOST_BUILD="$RUNNER_TEMP/llvm-host"
+          bash odyssey/ps5/tools/build-llvm-ps5.sh
+          # What the title's build reads (ps5/tools/build-odyssey.sh); the rest is several GB
+          cd odyssey/build/ps5/llvm
+          keep=$(mktemp -d)
+          src=llvm-project-18.1.8.src
+          mkdir -p "$keep/$src/llvm" "$keep/$src/clang" "$keep/target/lib" "$keep/target/tools/clang"
+          cp -r $src/llvm/include $src/llvm/LICENSE.TXT "$keep/$src/llvm/"
+          cp -r $src/clang/include "$keep/$src/clang/"
+          cp target/lib/*.a "$keep/target/lib/"
+          cp -r target/include "$keep/target/"
+          cp -r target/tools/clang/include "$keep/target/tools/clang/"
+          cd ..
+          rm -rf llvm && mv "$keep" llvm
+          du -sh llvm
+
+  title:
+    needs: [radv, llvm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: odyssey
+      - name: Driver
+        uses: actions/cache/restore@v4
+        with:
+          path: odyssey/.deps/ps5/radv
+          key: ${{ env.RADV_CACHE }}-${{ env.MESA_REVISION }}-${{ env.RADV_RECIPE_REVISION }}-${{ env.SDK_REVISION }}
+          fail-on-cache-miss: true
+      - name: Compiler
+        uses: actions/cache/restore@v4
+        with:
+          path: odyssey/build/ps5/llvm
+          key: ${{ env.LLVM_CACHE }}-${{ env.SDK_REVISION }}-${{ hashFiles('odyssey/ps5/tools/build-llvm-ps5.sh', 'odyssey/ps5/patches/llvm-18-*') }}
+          fail-on-cache-miss: true
+      - name: Libraries cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            odyssey/.deps/ps5/shaderc
+            odyssey/.deps/ps5/zstd
+            odyssey/.deps/ps5/ffmpeg
+            odyssey/.deps/ps5/downloads
+          key: ps5-libs-1-${{ env.SDK_REVISION }}-${{ hashFiles('odyssey/ps5/tools/build-shaderc.sh', 'odyssey/ps5/tools/build-zstd-ps5.sh', 'odyssey/ps5/tools/setup-ffmpeg.sh', 'odyssey/ps5/deps.lock') }}
+      - name: Packages and SDK
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-18 lld-18 llvm-18-dev libclang-rt-18-dev cmake \
+            ninja-build unzip wget rsync zlib1g-dev python3-pip
+          git init -q forever/PS5_PayloadSDK
+          git -C forever/PS5_PayloadSDK fetch -q --depth 1 https://github.com/bizkut/ps5-forever-sdk "$SDK_REVISION"
+          {
+            echo "LLVM_CONFIG=/usr/bin/llvm-config-18"
+            echo "PS5_CLANG=/usr/bin/clang-18"
+            echo "PYTHON=/usr/bin/python3"
+            echo "PS5_FFMPEG_JOBS=$(nproc)"
+            echo "JOBS=$(nproc)"
+          } >> "$GITHUB_ENV"
+      - name: Libraries
+        working-directory: odyssey
+        run: |
+          bash ps5/tools/build-shaderc.sh
+          bash ps5/tools/build-zstd-ps5.sh
+          bash ps5/tools/setup-ffmpeg.sh
+          bash ps5/tools/build-capstone-ps5.sh
+      - name: The title
+        working-directory: odyssey
+        run: |
+          PS5_GAMECODE=console bash ps5/tools/build-odyssey.sh
+          bash ps5/tools/package-odyssey-release.sh "0.3.0-stalls-${GITHUB_SHA::8}"
+          sha256sum ps5/dist/odyssey-console/PPSA90310/eboot.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SuperOdyssey-PS5-${{ github.sha }}
+          path: odyssey/build/ps5/releases/*.zip
+          if-no-files-found: error
