@@ -58,8 +58,9 @@ mkdir -p "$out/obj" build/ps5/inc
 LC_ALL=C tr -d '\r' < third_party/smaa/SMAA.hlsl | LC_ALL=C tr '\200-\377' '?' |
     sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n"/' > build/ps5/inc/smaa_hlsl.inc
 # The shader preparation's id, as the Makefile computes it (PREP_ID: the caches survive a rebuild of anything else)
-prep_id=$(cat runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h runtime/nvn/vulkan/shaders.c \
-    runtime/nvn/vulkan/known_programs.txt | tr -d '\015' | sha256sum | cut -c1-12)
+# shortcut: pinned to v0.3.0's own (shaders.c changed only in how it indexes the pack, not in what it makes), so a
+# console that played v0.3.0 keeps its cache; compute it again when the translator or the pack's contents change
+prep_id=a5726a3596b5
 cflags="-O2 -g1 -Wall -Wno-unused-function -fno-strict-aliasing -fno-omit-frame-pointer -ffunction-sections \
 -fdata-sections -fexceptions -Iruntime -Iruntime/nvn -Iruntime/ps5/include -Ithird_party -I$deps/radv/include \
 -I$deps/shaderc/include -I$deps/zstd/include -I$ffmpeg/include -Ithird_party/vma -Ithird_party/smaa/Textures -Ibuild/ps5/inc -Iruntime/ui -Ithird_party/imgui -Ithird_party/imgui/backends \

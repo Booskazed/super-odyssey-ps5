@@ -1935,6 +1935,9 @@ static bool sync_shaders(void);
 static void *worker(void *a) {
     (void)a;
     RT_THREAD_NAME("shader worker");
+#ifdef __PROSPERO__
+    ps5_thread_behind();
+#endif
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
         Job *j;
@@ -2083,6 +2086,9 @@ static pthread_cond_t tjobs_cond = PTHREAD_COND_INITIALIZER;
 static void *translator(void *a) {
     (void)a;
     RT_THREAD_NAME("translator");
+#ifdef __PROSPERO__
+    ps5_thread_behind();
+#endif
     for (;;) {
         pthread_mutex_lock(&tjobs_lock);
         Job *j;
@@ -5938,6 +5944,128 @@ static bool blob_put(uint64_t h, const void *data, size_t size) {
     return ok;
 }
 
+// A library's file, put together in memory (lib_save_binary), then written: <path>.<n>.tmp, renamed when complete.
+typedef struct PbinFile { struct PbinFile *next; char path[64]; uint8_t *d; size_t n, cap; bool ok; } PbinFile;
+static void pbin_put(PbinFile *b, const void *d, size_t n) {
+    if (!b->ok) return;
+    if (b->cap - b->n < n) {
+        size_t cap = (b->n + n) * 2;
+        uint8_t *g = realloc(b->d, cap);
+        if (!g) { b->ok = false; return; }
+        b->d = g, b->cap = cap;
+    }
+    memcpy(b->d + b->n, d, n);
+    b->n += n;
+}
+static bool pbin_file_write(const PbinFile *b) {
+    static _Atomic unsigned serial;
+    char tmp[96];
+    snprintf(tmp, sizeof tmp, "%s.%x.tmp", b->path, atomic_fetch_add(&serial, 1));
+    FILE *f = fopen(tmp, "wb");
+    bool ok = f && fwrite(b->d, 1, b->n, f) == b->n;
+    if (f) ok = fclose(f) == 0 && ok;
+    if (ok) ok = SDL_RenamePath(tmp, b->path);
+    if (!ok) remove(tmp);
+    return ok;
+}
+
+#ifdef __PROSPERO__
+// PS5: a library took ~1.1 s here, ~0.1 s of it the driver's compile (the census, a first play on 14.42, 2026-12-29);
+// the rest is around its file, and the draw waited for all of it: every new scene stood still. So the folder is read
+// once - a library not in it is not looked for on the disk - and the files are written by threads of their own, after
+// the library is in use. One not yet written when the title closes is compiled again the next time.
+#define PBIN_NAMES (1u << 16)
+#define PBIN_PROBES 256
+static _Atomic uint64_t pbin_names[PBIN_NAMES];
+static _Atomic bool pbin_names_whole;
+static _Atomic uint64_t ps5_lookup_ns, ps5_capture_ns, ps5_write_ns;
+static _Atomic uint32_t ps5_lookups, ps5_captures, ps5_writes, ps5_waiting;
+
+static uint64_t pbin_name(const char *file) { uint64_t h = strtoull(file, NULL, 16); return h ? h : 1; }
+static bool pbin_name_has(uint64_t h, bool add) {  // (true also when it can't tell: then the disk is asked)
+    uint32_t s = (uint32_t)(h ^ (h >> 32)) & (PBIN_NAMES - 1);
+    for (int i = 0; i < PBIN_PROBES; i++, s = (s + 1) & (PBIN_NAMES - 1)) {
+        uint64_t e = atomic_load(&pbin_names[s]);
+        if (!e && !add) return false;
+        if (!e && atomic_compare_exchange_strong(&pbin_names[s], &e, h)) return true;
+        if (e == h) return true;
+    }
+    if (add) atomic_store(&pbin_names_whole, false);
+    return true;
+}
+static bool pbin_maybe(const char *path) {
+    return !atomic_load(&pbin_names_whole) || pbin_name_has(pbin_name(path + strlen("cache/pbin/")), false);
+}
+static void pbin_names_read(void) {  // (pbin_init, once)
+    DIR *d = opendir("cache/pbin");
+    if (!d) return;
+    uint64_t t0 = plat_now_ns();
+    unsigned n = 0;
+    atomic_store(&pbin_names_whole, true);
+    for (struct dirent *e; (e = readdir(d)) != NULL;)
+        if (strlen(e->d_name) == 20 && !strcmp(e->d_name + 16, ".bin")) pbin_name_has(pbin_name(e->d_name), true), n++;
+    closedir(d);
+    LOG("[pbin] %u saved libraries, listed in %.0f ms\n", n, (plat_now_ns() - t0) / 1e6);
+}
+
+static PbinFile *pbin_first, **pbin_last = &pbin_first;
+static pthread_mutex_t pbin_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pbin_cond = PTHREAD_COND_INITIALIZER;
+static int pbin_writers;
+static void pbin_file_done(PbinFile *b) {
+    uint64_t t0 = plat_now_ns();
+    if (pbin_file_write(b)) pbin_name_has(pbin_name(b->path + strlen("cache/pbin/")), true);
+    else {
+        static _Atomic int nlog;
+        if (atomic_fetch_add(&nlog, 1) < 8) LOG("[vk] pipeline binary %s not written\n", b->path);
+    }
+    atomic_fetch_add(&ps5_write_ns, plat_now_ns() - t0);
+    free(b->d);
+    free(b);
+}
+static void *pbin_writer(void *arg) {
+    (void)arg;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+    for (;;) {
+        pthread_mutex_lock(&pbin_lock);
+        while (!pbin_first) pthread_cond_wait(&pbin_cond, &pbin_lock);
+        PbinFile *b = pbin_first;
+        if (!(pbin_first = b->next)) pbin_last = &pbin_first;
+        pthread_mutex_unlock(&pbin_lock);
+        pbin_file_done(b);
+        uint32_t left = atomic_fetch_sub(&ps5_waiting, 1) - 1, n = atomic_fetch_add(&ps5_writes, 1) + 1;
+        if (n % 100 == 0 || (!left && n > 20)) {
+            uint32_t nl = atomic_load(&ps5_lookups), nc = atomic_load(&ps5_captures);
+            LOG("[pbin] a library: looked for in %.1f ms, its data taken in %.1f ms; written behind in %.1f ms (%u written, %u waiting)\n",
+                atomic_load(&ps5_lookup_ns) / 1e6 / (nl ? nl : 1), atomic_load(&ps5_capture_ns) / 1e6 / (nc ? nc : 1),
+                atomic_load(&ps5_write_ns) / 1e6 / n, n, left);
+        }
+    }
+    return NULL;
+}
+static void pbin_write_later(PbinFile *b) {
+    pthread_mutex_lock(&pbin_lock);
+    while (pbin_writers < 4) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, pbin_writer, NULL)) break;
+        pthread_detach(t);
+        pbin_writers++;
+    }
+    bool queued = pbin_writers > 0;
+    if (queued) {
+        b->next = NULL;
+        *pbin_last = b;
+        pbin_last = &b->next;
+        atomic_fetch_add(&ps5_waiting, 1);
+        pthread_cond_signal(&pbin_cond);
+    }
+    pthread_mutex_unlock(&pbin_lock);
+    if (!queued) pbin_file_done(b);
+}
+#else
+#define pbin_maybe(path) true
+#endif
+
 static bool pbin_init(void) {
     static int ok = -1;
     if (ok >= 0) return ok;
@@ -5968,6 +6096,9 @@ static bool pbin_init(void) {
                 FILE *f = fopen("cache/pbin/content-keys", "w");
                 if (f) fclose(f);
             }
+#ifdef __PROSPERO__
+            pbin_names_read();
+#endif
         }
         else LOG("[vk] pipeline binaries: the driver's functions are missing - off\n");
         ok = have;
@@ -6025,11 +6156,11 @@ static VkPipeline lib_from_binary(const Prog *p, VkGraphicsPipelineCreateInfo *p
     if (!lib_key(pi, part, &now)) return VK_NULL_HANDLE;
     char path[64];
     pbin_path(path, sizeof path, p, frag, fill, &now);
-    FILE *f = fopen(path, "rb");
+    FILE *f = pbin_maybe(path) ? fopen(path, "rb") : NULL;
     bool legacy = !f;
     if (legacy) {
         pbin_path(path, sizeof path, p, frag, fill, NULL);
-        f = fopen(path, "rb");
+        f = pbin_maybe(path) ? fopen(path, "rb") : NULL;
     }
     if (!f) { atomic_fetch_add(&stat_bin_absent, 1); return VK_NULL_HANDLE; }
     uint32_t head[3], n = 0;  // magic, version, count
@@ -6110,15 +6241,16 @@ static bool lib_save_binary(const Prog *p, VkPipeline lib, bool frag, int fill, 
         hi.pPipelineBinaries = bins;
         ok = pf_create_bins(g_vk.dev, &ci, NULL, &hi) == VK_SUCCESS;
     }
-    char path[64], tmp[80];
-    pbin_path(path, sizeof path, p, frag, fill, pk);
-    snprintf(tmp, sizeof tmp, "%s.%llx.tmp", path, (unsigned long long)(uintptr_t)lib);
-    FILE *f = ok ? fopen(tmp, "wb") : NULL;
-    if (f) {
+    PbinFile *b = ok ? calloc(1, sizeof *b) : NULL;
+    if (b) {
+        pbin_path(b->path, sizeof b->path, p, frag, fill, pk);
+        b->ok = true;
         uint32_t head[3] = {PBIN_MAGIC, PBIN_VERSION, n};
-        ok = fwrite(head, 4, 3, f) == 3 && fwrite(&pbin_global.keySize, 4, 1, f) == 1 &&
-             fwrite(pbin_global.key, 1, pbin_global.keySize, f) == pbin_global.keySize &&
-             fwrite(&pk->keySize, 4, 1, f) == 1 && fwrite(pk->key, 1, pk->keySize, f) == pk->keySize;
+        pbin_put(b, head, sizeof head);
+        pbin_put(b, &pbin_global.keySize, 4);
+        pbin_put(b, pbin_global.key, pbin_global.keySize);
+        pbin_put(b, &pk->keySize, 4);
+        pbin_put(b, pk->key, pk->keySize);
         for (uint32_t i = 0; ok && i < n; i++) {
             VkPipelineBinaryDataInfoKHR di = {.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR, .pipelineBinary = bins[i]};
             VkPipelineBinaryKeyKHR k = {.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
@@ -6136,23 +6268,37 @@ static bool lib_save_binary(const Prog *p, VkPipeline lib, bool frag, int fill, 
                 if (!bh) bh = hash_words(0x2545f4914f6cdd1dull, buf, size & ~(size_t)7) ^ size;
                 kind = blob_put(bh, buf, size);
             }
-            ok = ok && fwrite(&k.keySize, 4, 1, f) == 1 && fwrite(k.key, 1, k.keySize, f) == k.keySize &&
-                 fwrite(&s64, 8, 1, f) == 1 && fwrite(&kind, 1, 1, f) == 1 &&
-                 (kind ? fwrite(&bh, 8, 1, f) == 1 : fwrite(buf, 1, size, f) == size);
+            if (ok) {
+                pbin_put(b, &k.keySize, 4);
+                pbin_put(b, k.key, k.keySize);
+                pbin_put(b, &s64, 8);
+                pbin_put(b, &kind, 1);
+                if (kind) pbin_put(b, &bh, 8);
+                else pbin_put(b, buf, size);
+            }
             free(buf);
         }
-        ok = fclose(f) == 0 && ok;
-        if (ok) ok = SDL_RenamePath(tmp, path);
-        if (!ok) remove(tmp);
-    }
+        ok = ok && b->ok;
+    } else ok = false;
     for (uint32_t i = 0; i < n; i++) if (bins[i]) pf_destroy_bin(g_vk.dev, bins[i], NULL);
     VkReleaseCapturedPipelineDataInfoKHR ri = {.sType = VK_STRUCTURE_TYPE_RELEASE_CAPTURED_PIPELINE_DATA_INFO_KHR, .pipeline = lib};
     pf_release_captured(g_vk.dev, &ri, NULL);
+#ifdef __PROSPERO__
+    if (ok) {  // (its data is ours now: the file later, see pbin_write_later)
+        atomic_fetch_add(&stat_bin_saves, 1);
+        pbin_write_later(b);
+        return true;
+    }
+#else
+    if (ok) ok = pbin_file_write(b);
+#endif
     if (ok) atomic_fetch_add(&stat_bin_saves, 1);
     else {
         static int nlog;
-        if (nlog++ < 8) LOG("[vk] pipeline binary %s not saved (%u binaries)\n", path, n);
+        if (nlog++ < 8) LOG("[vk] pipeline binary %s not saved (%u binaries)\n", b ? b->path : "", n);
     }
+    if (b) free(b->d);
+    free(b);
     return ok;
 }
 
@@ -6244,6 +6390,9 @@ static VkPipeline shader_lib_make(Prog *p, bool frag, int fill, bool cached_only
     if (pbin && !capture_only && (!cached_only || g_draw_must_wait || t_cached_takes_binary)) {
         pi.pNext = &f2;
         VkPipeline lib = lib_from_binary(p, &pi, frag, fill, part, &driver_miss);
+#ifdef __PROSPERO__
+        atomic_fetch_add(&ps5_lookup_ns, plat_now_ns() - t0), atomic_fetch_add(&ps5_lookups, 1);
+#endif
         pi.pNext = f2.pNext;
         if (lib) {
             shader_time_log(frag ? "binary library fs" : "binary library vs", p->code[1], t0);
@@ -6284,7 +6433,14 @@ static VkPipeline shader_lib_make(Prog *p, bool frag, int fill, bool cached_only
             lib = create_lib_in(VK_NULL_HANDLE, &pi, part);
             pi.pNext = f2.pNext;
             if (lib && keyed) {
-                if (!lib_save_binary(p, lib, frag, fill, &pk) && !capture_only) {
+#ifdef __PROSPERO__
+                uint64_t ts = plat_now_ns();
+                bool saved = lib_save_binary(p, lib, frag, fill, &pk);
+                atomic_fetch_add(&ps5_capture_ns, plat_now_ns() - ts), atomic_fetch_add(&ps5_captures, 1);
+#else
+                bool saved = lib_save_binary(p, lib, frag, fill, &pk);
+#endif
+                if (!saved && !capture_only) {
                     // (not saved: into the pipeline cache as well, so the next run isn't a compile again)
                     VkPipeline again = create_lib(&pi, part);
                     if (again) vkDestroyPipeline(g_vk.dev, again, NULL);

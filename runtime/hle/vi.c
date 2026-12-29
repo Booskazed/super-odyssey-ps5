@@ -21,6 +21,10 @@ volatile bool g_fg_clock;
 static uint64_t vsync_period_ns(void) {
 #ifdef __PROSPERO__
     if (g_fg_clock) return 16733000ull;
+    // The console's display runs at 59.94 / 119.88 Hz: at 60 the game got a picture ahead of it every 17 s, and with
+    // VSync On waited a refresh for it
+    uint64_t hz = (uint64_t)odyssey_native_hz();
+    if (hz == 60 || hz == 120) return 1001000000ull / hz;
 #endif
     return 1000000000ull / (uint64_t)odyssey_native_hz();
 }
@@ -66,6 +70,9 @@ static bool disp_lock(uint64_t now, double *period, uint64_t *last) {
     if (on < 0) {
         const char *e = getenv("ODYSSEY_VSYNC_LOCK");
         on = !e || atoi(e);  // (Windows too, since 2026-11-16: the game's timer kept in step with the display)
+#ifdef __PROSPERO__
+        if (!e) on = 0;  // (RADV's present wait here ends with the GPU's work, not on the screen: the timer would follow itself)
+#endif
     }
     if (!on || g_present_immediate) return false;
     pthread_mutex_lock(&disp_mx);

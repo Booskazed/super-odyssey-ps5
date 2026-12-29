@@ -41,6 +41,17 @@ static const char *settings_file(void) {
 }
 const char *settings_current_file(void) { return settings_file(); }
 
+// The file's names of the two settings whose PS5 default changed after 0.3.0. That version wrote every default to the
+// file as soon as one setting was touched: under the old names the new defaults would never reach its players. What a
+// player chooses from now on is kept under these.
+#ifdef __PROSPERO__
+#define KEY_VSYNC "ps5_vsync_mode"
+#define KEY_SHADER_PRELOAD "ps5_shader_preload"
+#else
+#define KEY_VSYNC "vsync_mode"
+#define KEY_SHADER_PRELOAD "shader_preload"
+#endif
+
 Settings g_settings = {
     .window_mode = BORDERLESS,  // (owner 2026-11-16: the first-start defaults, the same on Windows, Linux and the Steam Deck)
     .volume = 1.0f,
@@ -88,7 +99,11 @@ Settings g_settings = {
     // First start (owner, 2026-11-16): the Switch's docked setup (console_mode docked), its dynamic resolution off
     // (always the full resolution) and VSync off (owner 2026-11-20, after a day of Fast: Off again for new players).
     .game_dynres = false,
+#ifdef __PROSPERO__
+    .vsync = VSYNC_ON,        // (a television: no tearing. This and shader_preload below, on by default on PS5: w7cz's idea, super-odyssey-ps5-trytofix)
+#else
     .vsync = VSYNC_OFF,
+#endif
     .res_mode = RES_DISPLAY,  // (100%: the display's resolution - owner 2026-11-20)
     .memory = MEMORY_NORMAL,  // (owner 2026-11-20; Auto picked Low under 12 GB of RAM)
     .low_gpu_memory = false,  // (owner 2026-11-20: opt-in, not chosen by the GPU memory's size)
@@ -112,7 +127,11 @@ Settings g_settings = {
     .sherm_aim_x = 100, .sherm_aim_y = 100,
     .aniso = ANISO_GAME,  // (the game's own level, as on the Switch - owner 2026-11-16: the defaults look as the original)
     .frame_rate = FPS_60,
+#ifdef __PROSPERO__
+    .shader_preload = true,   // (no separate shader preparation here - main_ps5.c - so an area's known shaders are built as it loads)
+#else
     .shader_preload = false,  // (it costs a lot of memory: nvn/vulkan/exec.c preload_room)
+#endif
     // (Faster kingdom arrival off by default since 2026-11-20 - owner; its four parts stay on, used once it is turned on)
     .fast_arrival = true, .arrival_mip_views = true, .arrival_barriers = true, .arrival_precreate = true, .arrival_submit = true,
     .early_fences = 1,   // (on: nvn/objects.c nvnSyncWait; owner 2026-11-16: the speed-ups on by default, every platform)
@@ -521,7 +540,7 @@ void settings_load(void) {
             g_settings.vsync = VSYNC_OFF;
             for (int i = 0; i < VSYNC_COUNT; i++) if (!strcmp(val, v[i])) g_settings.vsync = i;
         }
-        else if (!strcmp(key, "vsync_mode")) {
+        else if (!strcmp(key, KEY_VSYNC)) {
             static const char *const v[VSYNC_COUNT] = {"fast", "off", "on", "adaptive"};
             g_settings.vsync = VSYNC_OFF;
             for (int i = 0; i < VSYNC_COUNT; i++) if (!strcmp(val, v[i])) g_settings.vsync = i;
@@ -663,7 +682,7 @@ void settings_load(void) {
             int n = atoi(val);
             g_settings.aniso = n == 2 || n == 4 || n == 8 || n == 16 ? n : ANISO_GAME;  // ("game")
         }
-        else if (!strcmp(key, "shader_preload")) g_settings.shader_preload = atoi(val) != 0;
+        else if (!strcmp(key, KEY_SHADER_PRELOAD)) g_settings.shader_preload = atoi(val) != 0;
         else if (!strcmp(key, "shader_known_only")) g_settings.shader_known_only = atoi(val) != 0;
         else if (!strcmp(key, "shadow_quality")) {
             int v = !strcmp(val, "low") ? 3 : atoi(val);
@@ -791,7 +810,7 @@ void settings_save(void) {
     fprintf(f, "refresh_rate = %d\n", g_settings.refresh_rate);
     {
         static const char *const v[VSYNC_COUNT] = {"fast", "off", "on", "adaptive"};
-        fprintf(f, "vsync_mode = %s\n", v[g_settings.vsync >= 0 && g_settings.vsync < VSYNC_COUNT ? g_settings.vsync : VSYNC_OFF]);
+        fprintf(f, KEY_VSYNC " = %s\n", v[g_settings.vsync >= 0 && g_settings.vsync < VSYNC_COUNT ? g_settings.vsync : VSYNC_OFF]);
     }
     fprintf(f, "monitor = %d\n", g_settings.monitor);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
@@ -876,7 +895,7 @@ void settings_save(void) {
     else fprintf(f, "aniso = game\n");
     if (g_settings.frame_rate == FPS_AUTO) fprintf(f, "frame_rate = display\n");
     else fprintf(f, "frame_rate = %d\n", settings_fps_hz(g_settings.frame_rate));
-    fprintf(f, "shader_preload = %d\n", g_settings.shader_preload);
+    fprintf(f, KEY_SHADER_PRELOAD " = %d\n", g_settings.shader_preload);
     fprintf(f, "shader_known_only = %d\n", g_settings.shader_known_only);
     fprintf(f, "shadow_quality = %d\n", g_settings.shadow_quality);
     fprintf(f, "bloom_quality = %s\n", g_settings.bloom_quality == 2 ? "off" : g_settings.bloom_quality ? "high" : "switch");

@@ -150,6 +150,13 @@ static PackEnt *pk_find(uint64_t key) {  // (pk_lock)
 }
 
 static void pk_scan(void) {  // (pk_lock) records added since the last look (whole ones only: a write in progress waits)
+#ifdef __PROSPERO__
+    // PS5: one process, what it adds is indexed as it is written (cache_store_at). The file's headers are read once, not
+    // the new ones at every shader not in it - opened twice for each one, every other thread waiting on pk_lock.
+    static bool read_once;
+    if (read_once) return;
+    read_once = true;
+#endif
 #ifdef _WIN32
     struct _stat64 st;
     if (_stat64(PACK_PATH, &st) != 0 || (uint64_t)st.st_size <= pk_scanned) return;
@@ -242,6 +249,10 @@ static uint32_t *pack_load(uint64_t h, size_t *nwords) {
 }
 
 static uint32_t *legacy_load(uint64_t h, size_t *nwords) {  // (cache/spirv: one file per module, before the pack)
+#ifdef __PROSPERO__
+    (void)h, (void)nwords;
+    return NULL;  // (the PS5 title never had that folder)
+#endif
     char path[64];
     snprintf(path, sizeof path, "cache/spirv/%016llx.spv", (unsigned long long)h);
     FILE *f = fopen(path, "rb");
@@ -308,7 +319,14 @@ static void cache_store_at(uint64_t h, const uint32_t *spv, size_t nwords, int l
     if (pk_out != INVALID_HANDLE_VALUE) ok = WriteFile(pk_out, buf, (DWORD)total, &wrote, NULL) && wrote == total;
 #else
     if (pk_out < 0) { mkdir("cache", 0755); pk_out = open(PACK_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644); }
+#ifdef __PROSPERO__
+    pk_scan();  // (what the file held before this one)
+#endif
     if (pk_out >= 0) ok = write(pk_out, buf, total) == (ssize_t)total;
+#ifdef __PROSPERO__
+    off_t end = ok ? lseek(pk_out, 0, SEEK_END) : 0;  // (one writer, under pk_lock: the end is this record's)
+    if (end >= (off_t)total) pk_put(h, (uint64_t)end - total + sizeof(PackRec), (uint32_t)packed, (uint32_t)nwords);
+#endif
 #endif
     pthread_mutex_unlock(&pk_lock);
     free(buf);  // (the index learns it at its next scan: its offset is the file's)

@@ -1215,6 +1215,19 @@ static VkResult sc_acquire(VkSemaphore sem, uint32_t *image) {
     }
     if (p) return p(g_vk.dev, g_vk.swapchain, UINT64_MAX, sem, VK_NULL_HANDLE, image);
 #endif
+#ifdef __PROSPERO__
+    // A wait past 50 ms is a stall the player sees: said with where the GPU was - behind (its work long, or started
+    // late), or done and only the picture's flip missing.
+    uint64_t t0 = plat_now_ns();
+    VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, 50000000ull, sem, VK_NULL_HANDLE, image);
+    if (r != VK_TIMEOUT) return r;
+    uint64_t sent = vk_pending_seq() - 1, done = vk_completed_seq();
+    r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, sem, VK_NULL_HANDLE, image);
+    static int said;
+    if (said++ < 60) LOG("[vk] no free picture for %.0f ms; after 50 ms the GPU had done %llu of %llu submissions\n",
+                         (plat_now_ns() - t0) / 1e6, (unsigned long long)done, (unsigned long long)sent);
+    return r;
+#endif
     return vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, sem, VK_NULL_HANDLE, image);
 }
 static VkResult sc_present(VkQueue q, const VkPresentInfoKHR *pi) {

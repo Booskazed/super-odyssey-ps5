@@ -32,6 +32,7 @@ SDL_Thread *SDL_CreateThread(SDL_ThreadFunction fn, const char *name, void *data
 void SDL_WaitThread(SDL_Thread *thread, int *status);
 void SDL_DetachThread(SDL_Thread *thread);
 bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority);
+void ps5_thread_behind(void);  // the calling thread's normal priority is from now on just behind the title's others
 
 // ---- paths
 typedef enum { SDL_PATHTYPE_NONE, SDL_PATHTYPE_FILE, SDL_PATHTYPE_DIRECTORY, SDL_PATHTYPE_OTHER } SDL_PathType;

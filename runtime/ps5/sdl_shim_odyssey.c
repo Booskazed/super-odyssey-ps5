@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -56,7 +58,38 @@ void SDL_DetachThread(SDL_Thread *t) {
     // shortcut: the handle leaks (a few bytes per detached thread); they are long-lived worker threads
     if (t) pthread_detach(t->thread);
 }
-bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority) { (void)priority; return true; }
+// Every thread of the title starts at one priority, and this used to do nothing: the shader builds (exec.c: 9 threads
+// and more, busy for seconds) ran level with the game's and with RADV's own two - one starts the GPU's work, the other
+// shows the finished picture. Seen on a first play (14.42, 2026-12-29): 0.35-0.78 s in vkAcquireNextImageKHR again and
+// again while shaders were built, never once they were done. So the builds go behind the rest (ps5_thread_behind), and
+// further behind when nothing waits for them (SDL_THREAD_PRIORITY_LOW).
+// The system's scale: 256 first, 767 last, 700 for a title's threads.
+enum { PRIO_FIRST = 256, PRIO_LAST = 767 };
+static int prio_title, prio_policy;  // (prio_title 0: not known, priorities are left alone)
+static pthread_once_t prio_once = PTHREAD_ONCE_INIT;
+static __thread bool thread_behind;
+static void prio_read(void) {
+    struct sched_param sp = {0};
+    int rc = pthread_getschedparam(pthread_self(), &prio_policy, &sp);
+    if (!rc && sp.sched_priority >= PRIO_FIRST && sp.sched_priority <= PRIO_LAST) prio_title = sp.sched_priority;
+    ps5_logf("[ps5] thread priority %d, policy %d (%d)%s\n", sp.sched_priority, prio_policy, rc,
+             prio_title ? "" : ": not on the known scale, left alone");
+}
+bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority) {
+    pthread_once(&prio_once, prio_read);
+    if (!prio_title) return false;
+    int room = PRIO_LAST - prio_title;
+    struct sched_param sp = {.sched_priority = prio_title + (priority == SDL_THREAD_PRIORITY_LOW ? room * 3 / 4
+                                                             : thread_behind ? room / 4 : 0)};
+    int rc = pthread_setschedparam(pthread_self(), prio_policy, &sp);
+    static _Atomic int said;
+    if (rc && atomic_fetch_add(&said, 1) < 4) ps5_logf("[ps5] thread priority %d refused: %d\n", sp.sched_priority, rc);
+    return rc == 0;
+}
+void ps5_thread_behind(void) {
+    thread_behind = true;
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
+}
 
 // ---- paths
 bool SDL_GetPathInfo(const char *path, SDL_PathInfo *info) {
