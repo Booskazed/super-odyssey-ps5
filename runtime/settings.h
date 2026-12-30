@@ -67,7 +67,14 @@ enum { MENU_LANG_AUTO = 0, MENU_LANG_COUNT = N_LANGUAGES };
 extern const char *const g_language_codes[N_LANGUAGES];  // Persistencia; pt-BR usa en-US no jogo.
 extern const char *const g_language_names[N_LANGUAGES];  // for the menu ("Auto", "Japanese", ..., "Spanish")
 
+enum { RESERVE_OFF, RESERVE_AUTO, RESERVE_ALWAYS, RESERVE_COUNT };  // (frame_reserve: nvn/objects.c)
 enum { FG_OFF, FG_FSR, FG_DLSS, FG_COUNT };  // (frame_gen: AMD FSR - fsr3_sdk.c; NVIDIA DLSS - sl_glue.cpp)
+// Stereoscopic 3D (Display tab "3D display"; runtime/hle/odyssey_stereo.c draws the scene twice a frame from two cameras,
+// nvn/vulkan/exec.c puts the two pictures together, nvn/vulkan/leiasr.c / leiasr_linux.c weave them for a LeiaSR display):
+// SBS = side by side (each eye squeezed into half the width: 3D TVs and projectors), OU = over / under (half the
+// height each), SBS_FULL = side by side in a window twice as wide, nothing squeezed (3D glasses' 3840x1080), LEIASR = the Leia SR runtime's weaver (Acer SpatialLabs, Samsung Odyssey 3D): Direct3D 11 on Windows, Vulkan on Linux
+enum { STEREO_OFF = 0, STEREO_SBS = 1, STEREO_OU = 2, STEREO_LEIASR = 3, STEREO_SBS_FULL = 4, STEREO_COUNT };
+static const char *const STEREO_NAMES[STEREO_COUNT] = {"off", "sbs", "ou", "leiasr", "sbs_full"};
 enum { AUDIO_OUT_AUTO, AUDIO_OUT_STEREO, AUDIO_OUT_SURROUND, AUDIO_OUT_COUNT };  // (audio_output: Auto = 5.1 when the device has 6+ channels)
 
 typedef struct {
@@ -81,10 +88,21 @@ typedef struct {
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     int dlss_mode, dlss_preset;  // Windows NVIDIA modes and model hints, applied during play
     bool temporal_off;   // the menu's Upscale method: Off (the default) - no temporal upscaler, whatever the modes below
+    int stereo_mode;        // STEREO_*: stereoscopic 3D output (Windows / Linux Vulkan)
+    float stereo_depth;     // 0.1..6 (%): the eyes' separation as the parallax of the far distance, in percent of the
+                            // picture's width (1.5: 1.5% - comfortable on a monitor; a TV across the room takes more)
+    bool stereo_auto_converge;  // on (default): the screen plane follows the camera's target (Mario, or what a cutscene
+                            // looks at), smoothed, snapping at a camera cut; off: stereo_convergence
+    int stereo_converge_scale;  // 50..200 (%): auto - the screen plane at this share of the target's distance (under 100:
+                            // Mario in front of the screen)
+    int stereo_convergence; // 100..20000: manual - the distance of the screen plane in the game's units (~1 cm each)
+    bool stereo_full_rate;  // 3D pictures at the full frame rate (twice the draws); off: the frame rate's draws shared by the eyes
+    bool stereo_swap_eyes;  // the left eye's picture on the right and the other way round (a display that expects it)
     int frame_gen;          // FG_*: frame generation (Windows; needs an Upscale method): a generated frame between each two
     int low_latency;        // 0 off, 1 on, 2 on + boost: NVIDIA Reflex (Streamline: sl_glue.cpp)
     int hud_edges;          // pictures wider than 16:9: 1 the HUD at the picture's edges (default), 0 in a centred 16:9 box
     bool snapshot_clean;    // Snapshot Mode without its white frame and button guide (runtime/hle/odyssey_120.c layout_draw)
+    bool tutorial_videos;   // the game's lower-right tutorial video popups (PlayGuideMovie layouts, #335)
     int narrow_full;        // pictures narrower than 16:9 (16:10, 4:3): 0 the 16:9 view's height, sides cut (default),
                             // 1 its full width, taller (runtime/hle/odyssey_wide.c, #112)
     int temporal_backend, fsr3_mode, fsr3_sharpness, fsr3_cas_sharpness;
@@ -106,10 +124,14 @@ typedef struct {
     bool deband;         // smooth gradients: the game's final picture in half floats, dithered into the window (Vulkan:
                          // nvn/vulkan/textures.c vk_deband)
     float volume;        // master volume, 1 = 100%
+    int volume_music;    // the game's music (title screen, radio), percent (0-200), on top of the master volume
+    int volume_sfx;      // sound effects and voices, percent (0-200), on top of the master volume
     bool reverb;         // the audio renderer's reverb effect
     int audio_output;    // AUDIO_OUT_*: what the game is told the TV has (services/audio.c audio_channels, #35)
     bool movie_audio;
     bool show_fps, performance_overlay;
+    int frame_reserve;   // RESERVE_*: frames finished ahead of their time on the display, so that a long one doesn't show (nvn/objects.c)
+    bool vrr_pacing;     // (Linux, at 120 FPS) motion drawn for the time that passed, late frames shown at once (hle/odyssey_120.c)
     bool adaptive_fps;   // (adaptive_frame_rate) above 60: a lower frame rate while frames miss theirs (vulkan/device.c rate_control)
     // The performance overlay (runtime/ui/menu.mm draw_performance): where, how big, how see-through, and its parts
     int overlay_corner;   // OVERLAY_*
@@ -130,12 +152,14 @@ typedef struct {
     int controller_style;    // what the game is told player 1 holds: 0 auto, 1 a Pro Controller, 2 two Joy-Cons (#145)      // the up throw (#145): an upward flick of the controller (hle/input.c)
     int spin_pad, spin_key;  // the spin throw: the left stick turned a full circle and the throw pressed (hle/input.c)
     int shot_pad, shot_key;  // a screenshot of the window, saved as a PNG in the screenshots folder (platform)
+    int ride_pad, ride_key, replay_pad, replay_key;  // Record / Replay: hle/odyssey_ride.c
     int walk_pad, walk_key;  // the walk modifier (#196): held, the left stick is held to walk_speed % of a full tilt (hle/input.c)
     int walk_mode;           // 0 hold the modifier to walk; 1 hold it to run (the stick is limited unless it is held)
     int walk_speed;          // percent of a full tilt (15-90; at 10 a straight walk didn't register in the game) the left stick may reach while the walk modifier is held
     int amiibo;              // the virtual amiibo figure (runtime/hle/nfp.c k_figures; 0: none - no NFC reader)
     bool motion_blur;        // the game's blur while the camera turns (on: as the Switch; off: exec.c draw_, the HDR composite)
     int fov;                 // field of view, percent of the game's (100-150; wider in tan space: hle/odyssey_draw.c)
+    int shadow_walls;        // Shadows on walls: 0 off (translate.c shadowFacing), 1 as the Switch, a strip down the wall under Mario
     int shadow_soft;         // Shadow edges: 0 as the Switch, 1 soft (each shadow-map compare averaged: translate.c softShadow)
     int shadow_distance;     // 0 as the Switch, 1 high (2x), 2 very high (4x): how far the sun's shadows reach (hle/odyssey_draw.c)
     bool snapshot_full_rate; // Snapshot Mode not held to 30 FPS (nvn/objects.c nvnQueuePresentTexture, #123)
@@ -153,13 +177,17 @@ typedef struct {
     int stick_deadzone_l, stick_deadzone_r;
     int stick_range_l, stick_range_r;
     int motion_gyro_sens;      // percent, 25..400: the gyro's turn rates as the game gets them (aiming with motion)
+    bool direct_controllers;  // started from Steam: controllers read directly, not through Steam Input (#261, #262:
+                              // hle/input.c input_direct_prepare); read at start
     bool dsu;            // motion from a DSU (cemuhook) server instead of the controller's own (#156: hle/dsu.c)
     char dsu_host[64];   // its address (default 127.0.0.1)
     int dsu_port, dsu_slot;  // its port (26760) and the controller slot read (0-3)
     int shake_homing;    // the shake key / button: 0 shakes while held (as the Switch), 1 a homing throw (#137)
     int motion_shake_threshold;  // tenths of a G, 0..20: smaller jolts than this are not passed on (rumble, #107)
     bool mouse_camera;   // the mouse turns the camera (the right stick; the pointer is held in the window while playing)
+    bool menu_swap_ab;   // in the game's menus and the settings menu, a controller's buttons for A and B change places (#334)
     bool mouse_menus;    // in the game's menus, the mouse buttons are A / B (bound or not) and an unbound wheel the D-pad (hle/input.c, #64)
+    bool game_cursor;    // the mouse pointer in the game's look (ui/game_cursor.mm); off: the system's arrow
     int mouse_sensitivity;  // percent, 25..400 (runtime/hle/input.c mouse_stick)
     int mouse_sensitivity_y; // independent vertical speed; old mouse_sensitivity files initialize both axes
     bool mouse_invert_x;
@@ -195,6 +223,9 @@ typedef struct {
                             // corners and contact (nvn/vulkan/gtao.c; ODYSSEY_GTAO=0/1)
     int draw_distance;   // 0 as the Switch, 1 high (2x), 2 very high (4x): actors, their detail models and fades
                          // reach farther (runtime/hle/odyssey_draw.c; ODYSSEY_DRAW_DISTANCE=<factor> for tests)
+    int far_anim;  // 0 as the Switch: faraway characters animate in steps; 1 medium: steps start farther and stay
+                   // small; 2 every frame (runtime/hle/odyssey_draw.c odyssey_far_anim_apply; ODYSSEY_FAR_ANIM=0..2)
+    bool npc_fade;       // characters fade out right in front of the camera, as on the Switch (hle/odyssey_draw.c, #372)
     bool shader_known_only; // shaders set up ahead only when drawn before (any run): less CPU after a stage loads,
                          // more first-draw builds (exec.c renderer_program_hint; ODYSSEY_PREWARM=3). Off by default.
     bool fast_arrival;   // "Faster kingdom arrival" (menu): the three below together; off: all three off
@@ -205,6 +236,10 @@ typedef struct {
     bool arrival_precreate;  // (settings.ini only) a stage's render targets made while it loads, not at its first frame
     bool arrival_submit;     // (settings.ini only) a frame with many passes handed to the GPU in parts (exec.c begin_pass)
     bool skip_intro;     // no Joy-Con tips screen timer before the title (runtime/hle/odyssey_120.c; read at start)
+    bool big_cache_cores;  // Windows, a processor with a big L3 cache on some cores only: the game on those (platform/windows.c)
+    bool save_per_mods;  // each set of switched-on mods has saves of its own in the profile's folder (services/fs.c)
+    int save_profile;    // 1-5: whose save files (services/fs.c; read at start). 1: save/, the others save/profile-<n>/
+    bool skip_arrivals;  // the camera's flight over a kingdom left out, but on the first visit (runtime/hle/odyssey_arrival.c)
     int warmup;          // WARMUP_*: how long the start replays known pipelines (nvn/vulkan/exec.c vk_pipeline_prewarm)
     bool mute_unfocused; // no sound while the window isn't in front (services/audio.c)
     bool discord_presence; // the kingdom and time played on the player's Discord profile (runtime/discord.c)
@@ -214,6 +249,7 @@ typedef struct {
                          // (runtime/smoo_install.c, Settings > Online) or the player's in mods/ (runtime/mods.h
                          // MOD_CODE_NEEDS_ONLINE). Off by default: vanilla, as on a Switch with no connection and no
                          // code mod, whatever is in mods/. ODYSSEY_ONLINE=0/1 overrides it (the menu's Online page).
+    bool play_shows_page;  // --play (RecompLauncher) shows the configuration page first, for its Mods tab (#311)
     bool config_at_start;  // the configuration page before the game at every start (runtime/ui/setup.mm config_run)
     bool check_updates;  // look for a newer release at start (runtime/updater.c)
     char gpu[128];       // the graphics card by its Vulkan name, "" = automatic (nvn/vulkan/device.c; read at start;
@@ -222,6 +258,8 @@ typedef struct {
                            // most 32 bytes of UTF-8; "" = Link (settings_player_name; services/acc.c; read at start)
     char smoo_server[96];  // the online mod's server the menu picked, "host:port"; "" = no choice, ask in the game
                            // (settings_smoo_server; runtime/smooit.c, hle/swkbd.c)
+    char smoo_server_used[96];  // the pick the mod was last given (main.c give_mod_server): given once, so a server
+                                // chosen in the mod's own menu later stays; a new pick in the menu clears it
     // HDR (nvn/vulkan/device.c swapchain, exec.c present_view and the game's HDR composite, maxwell/translate.c
     // comp_hdr): an HDR10 window (PQ, BT.2020) where the display offers it, and the game's own highlights kept above
     // SDR white instead of its tone curve flattening them (native, not an expansion of the finished picture)

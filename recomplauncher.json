@@ -5,15 +5,16 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your extracted Super Mario Odyssey: the folder that holds exefs and romfs. Version 1.0.0, or 1.4.1 with the update already applied (its full romfs).",
-      "formats": [{ "type": "folder" }],
+      "label": "Your Super Mario Odyssey as a .nup file, or its extracted folder (the one that holds exefs and romfs). Version 1.0.0, or 1.4.1 with the update already applied (its full romfs).",
+      "formats": [{ "type": "file", "extensions": ["nup"] }, { "type": "folder" }],
       "check": { "file": "exefs/main" }
     }
   ],
   "start": {
     "program": ["SuperOdysseyRecomp.exe", "Super.Odyssey.PC.Recomp-linux-x86_64.AppImage"],
     "args": ["--play"],
-    "env": { "ODYSSEY_NO_UPDATE_CHECK": "1" }
+    "env": { "ODYSSEY_NO_UPDATE_CHECK": "1" },
+    "opens": "game"
   },
   "prepare": {
     "program": ["SuperOdysseyRecomp.exe", "Super.Odyssey.PC.Recomp-linux-x86_64.AppImage"],
@@ -56,6 +57,15 @@
   ],
   "settings": [
     {
+      "id": "page", "label": "Before the game", "group": "Mods",
+      "help": "Settings page: every start stops at the game's own page first, to switch mods on or off (Settings > Mods & Online), then Play.",
+      "choices": [
+        { "label": "Start right away", "set": { "play_shows_page": "0" } },
+        { "label": "Settings page", "set": { "play_shows_page": "1" } }
+      ],
+      "defaults": { "play_shows_page": "0" }
+    },
+    {
       "id": "window", "label": "Display mode", "group": "Display",
       "help": "A window, borderless full screen, or exclusive full screen.",
       "choices": [
@@ -97,6 +107,18 @@
         { "label": "Handheld", "set": { "console_mode": "handheld" } }
       ],
       "defaults": { "console_mode": "docked" }
+    },
+    {
+      "id": "stereo", "label": "3D display", "group": "Display",
+      "help": "Stereoscopic 3D: the game drawn from two cameras, about twice the GPU work. Side by side / Over-under for 3D TVs and projectors; LeiaSR for Acer SpatialLabs and Samsung Odyssey 3D screens (their software must be running).",
+      "choices": [
+        { "label": "Off", "set": { "stereo_mode": "off" } },
+        { "label": "Side by side", "set": { "stereo_mode": "sbs" } },
+        { "label": "Side by side, full width", "set": { "stereo_mode": "sbs_full" } },
+        { "label": "Over-under", "set": { "stereo_mode": "ou" } },
+        { "label": "LeiaSR (SpatialLabs, Odyssey 3D)", "set": { "stereo_mode": "leiasr" } }
+      ],
+      "defaults": { "stereo_mode": "off" }
     },
     {
       "id": "resolution", "label": "Internal resolution", "group": "Graphics",
@@ -175,7 +197,18 @@
   ],
   "system": {
     "windows": { "version": "10", "graphics": { "vulkan": "1.3" } },
-    "linux": { "glibc": "2.35", "graphics": { "vulkan": "1.3" } }
+    "linux": { "glibc": "2.35", "graphics": { "vulkan": "1.3" } },
+    "minimum": {
+      "os": "Windows 10/11 (x64)",
+      "gpu": "Vulkan 1.3 GPU (1.2 experimental)",
+      "ram": "8 GB",
+      "storage": "about 12 GB free disk space"
+    },
+    "recommended": {
+      "cpu": "AVX2 CPU recommended (older CPUs work, slower)",
+      "ram": "16 GB"
+    },
+    "notes": "Linux / Steam Deck (experimental): a Vulkan 1.3 driver, fuse3 if needed."
   },
   "exit_codes": { "0": "ok" }
 }

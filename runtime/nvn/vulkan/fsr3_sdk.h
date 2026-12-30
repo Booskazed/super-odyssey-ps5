@@ -19,6 +19,7 @@ void vk_fsr3_init(void);
 bool vk_fsr3_available(void);
 bool vk_fsr4_available(void);
 void vk_fsr3_release(void); // caller must wait for the last dispatch's submission
+void vk_fsr3_eye(int eye);  // (stereo 3D: the history of eye 0 or 1 from here on)
 bool vk_fsr3_dispatch(VkCommandBuffer cb, const Fsr3Frame *frame);
 
 // FSR frame generation (AMD's frame generation swapchain, Vulkan): one generated frame between each two the game
@@ -33,12 +34,23 @@ VkResult vk_fg_acquire(VkSwapchainKHR sc, VkSemaphore sem, uint32_t *image);
 void vk_fg_set_hdr_metadata(VkSwapchainKHR sc, const VkHdrMetadataEXT *meta);
 VkResult vk_fg_present(VkQueue q, const VkPresentInfoKHR *pi);  // (queue lock held)
 void vk_fg_prepare(VkCommandBuffer cb, const FgFrame *f);
+void vk_fg_plain(VkCommandBuffer cb, VkImage image);  // this frame's picture without the HUD and overlays (exec.c)
 void vk_fg_wait(void);  // its presents done (before vkDeviceWaitIdle)
 #else  // (AMD's runtimes are Windows DLLs: elsewhere FSR 3.1 / 4 and frame generation are never available)
+#ifdef __linux__  // (but for a FSR 4 library of the player's own: ODYSSEY_FSR4_LIB, fsr3_sdk.c)
+void vk_fsr3_init(void);
+bool vk_fsr3_available(void);
+bool vk_fsr4_available(void);
+void vk_fsr3_release(void);
+void vk_fsr3_eye(int eye);
+bool vk_fsr3_dispatch(VkCommandBuffer cb, const Fsr3Frame *frame);
+#else
 static inline bool vk_fsr3_available(void) { return false; }
 static inline bool vk_fsr4_available(void) { return false; }
 static inline void vk_fsr3_release(void) {}
+static inline void vk_fsr3_eye(int eye) { (void)eye; }
 static inline bool vk_fsr3_dispatch(VkCommandBuffer cb, const Fsr3Frame *f) { (void)cb, (void)f; return false; }
+#endif
 static inline bool vk_fg_active(void) { return false; }
 static inline void vk_fg_prepare(VkCommandBuffer cb, const FgFrame *f) { (void)cb, (void)f; }
 static inline void vk_fg_wait(void) {}

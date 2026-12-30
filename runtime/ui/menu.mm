@@ -33,6 +33,7 @@ extern "C" const char *dualsense_haptics_status(void); // (hle/dualsense_haptics
 #include "theme.h"
 #include "ui_anim.h"
 #include "i18n.h"
+#include "game_cursor.h"  // (k_cap_outline)
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -63,6 +64,7 @@ void controls_bindings_draw(float scale);  // controls_ui.mm
 void controls_feed(void);  // controls_ui.mm: both tables as rows, for the game's own page
 #include "../input_bind.h"
 #include "../paths.h"
+#include "../odyssey_ride.h"
 }
 
 // ------------------------------------------------------------------ state shared with the main thread
@@ -106,9 +108,22 @@ static void refresh_displays(void) {
     g_displays.swap(choices);
     pthread_mutex_unlock(&g_displays_mutex);
 }
-extern "C" bool menu_stats_visible(void) {
-    return g_settings.show_fps || g_settings.performance_overlay;
+static bool stats_on(void) { return g_settings.show_fps || g_settings.performance_overlay; }
+// A note in the window's corner from outside the menu (odyssey_ride.c), over the game as the statistics are
+static pthread_mutex_t g_message_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_message[160];
+static std::atomic<uint64_t> g_message_until;
+extern "C" void menu_message(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    pthread_mutex_lock(&g_message_lock);
+    vsnprintf(g_message, sizeof g_message, tr_fmt(fmt), ap);
+    pthread_mutex_unlock(&g_message_lock);
+    va_end(ap);
+    g_message_until = SDL_GetTicks() + 3500;
 }
+static bool message_up(void) { uint64_t t = g_message_until.load(); return t && SDL_GetTicks() < t; }
+extern "C" bool menu_stats_visible(void) { return stats_on() || message_up(); }
 
 struct QEvent {
     enum { KEY, ANALOG, MOUSE_POS, MOUSE_BUTTON, WHEEL, TEXT, RESET } kind;
@@ -261,6 +276,12 @@ static void reset_menu_events(void) {
 }
 
 bool menu_is_open(void) { return g_open.load(); }
+static bool capturing();
+static bool stick_down[4];
+extern "C" void menu_let_go(void) {  // (hle/input.c, event thread: a controller is left out from now on, whatever it holds)
+    for (bool &d : stick_down) d = false;
+    if (capturing()) reset_menu_events();
+}
 void menu_setup_mode(bool on) { g_setup.store(on); }
 // (render thread, before the menu's frame) last frame's rectangle, in the window's pixels
 extern "C" bool menu_live_picture_px(float r[4]) {
@@ -359,9 +380,10 @@ static ImGuiKey key_from_pad(SDL_JoystickID pad, Uint8 b) {
     // By place also because the Deck sends each press twice, from its own controller and from Steam's virtual one,
     // and a label each way made one press both confirm and back: on the list, confirm won and reopened the page.
     if ((g_native_page.load() || g_quit_only.load()) && (b == SDL_GAMEPAD_BUTTON_SOUTH || b == SDL_GAMEPAD_BUTTON_EAST)) {
-        if (b == g_bind_pad[BIND_A]) return ImGuiKey_GamepadFaceDown;
-        if (b == g_bind_pad[BIND_B]) return ImGuiKey_GamepadFaceRight;
-        return b == SDL_GAMEPAD_BUTTON_EAST ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight;  // (the game's places)
+        bool swap = g_settings.menu_swap_ab;  // ("Swap A and B in menus", as in the game's own)
+        if (b == g_bind_pad[swap ? BIND_B : BIND_A]) return ImGuiKey_GamepadFaceDown;
+        if (b == g_bind_pad[swap ? BIND_A : BIND_B]) return ImGuiKey_GamepadFaceRight;
+        return (b == SDL_GAMEPAD_BUTTON_EAST) != swap ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight;  // (the game's places)
     }
     if (b == SDL_GAMEPAD_BUTTON_SOUTH || b == SDL_GAMEPAD_BUTTON_EAST) {
         SDL_Gamepad *gp = SDL_GetGamepadFromID(pad);
@@ -428,6 +450,7 @@ static void sync_mouse_cursor(bool ui_active) {
             draw_cursor, show, ui_active, mouse_window ? SDL_GetWindowRelativeMouseMode(mouse_window) : -1);
         last = state;
     }
+    if (show && mouse_window) game_cursor_sync(mouse_window);  // (the game's look, or the system's arrow)
     if (show == SDL_CursorVisible()) return;
     if (show) SDL_ShowCursor();
     else SDL_HideCursor();
@@ -446,7 +469,6 @@ bool menu_handle_event(const SDL_Event *e) {
         g_want_window_apply.store(true);
     }
     static SDL_JoystickID back_pad, start_pad;
-    static bool stick_down[4];
     if (e->type == SDL_EVENT_WINDOW_FOCUS_GAINED) g_app_unfocused = false;
     if (e->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         g_app_unfocused = true;  // (the audio's Mute in background)
@@ -1042,7 +1064,14 @@ static void drain_events(ImGuiIO &io) {
         switch (q.kind) {
         case QEvent::KEY: io.AddKeyEvent(q.key, q.down); break;
         case QEvent::ANALOG: io.AddKeyAnalogEvent(q.key, q.value > 0.1f, q.value); break;
-        case QEvent::MOUSE_POS: io.AddMousePosEvent(q.x, q.y); break;
+        case QEvent::MOUSE_POS: {
+            float x = q.x;
+#ifndef __APPLE__  // (full-width side by side: the menu is in both halves of the window)
+            if (g_settings.stereo_mode == STEREO_SBS_FULL && x >= io.DisplaySize.x) x -= io.DisplaySize.x;
+#endif
+            io.AddMousePosEvent(x, q.y);
+            break;
+        }
         case QEvent::MOUSE_BUTTON: io.AddMouseButtonEvent(q.button, q.down); break;
         case QEvent::WHEEL: io.AddMouseWheelEvent(q.x, q.y); break;
         case QEvent::TEXT: io.AddInputCharactersUTF8(q.text); break;
@@ -1068,16 +1097,18 @@ extern "C" bool vk_prepare_requested(void);       // runtime/nvn/vulkan/device.c
 extern "C" void vk_prepare_request(bool on);
 #ifndef __APPLE__
 extern "C" bool vk_gpu_is_nvidia(void);     // runtime/nvn/vulkan/device.c
+extern "C" bool vk_antilag_available(void);
 extern "C" bool vk_gpu_is_amd(void);
 extern "C" bool vk_temporal_enabled(void);  // runtime/nvn/vulkan/dlss_probe.c
 extern "C" double vk_temporal_scale(void);
 extern "C" void vk_temporal_render_size(double vw, double vh, double scale, double *rw, double *rh);
 extern "C" bool vk_temporal_active_info(uint32_t *in_w, uint32_t *in_h, uint32_t *out_w, uint32_t *out_h);
 extern "C" bool vk_fsr2_available(void);    // runtime/nvn/vulkan/fsr2.c
+extern "C" bool vk_fsr31_any(void);         // runtime/nvn/vulkan/dlss_probe.c (AMD's runtime or our own code)
+extern "C" bool vk_fsr4_available(void);    // runtime/nvn/vulkan/fsr3_sdk.c (Linux: only with a library, ODYSSEY_FSR4_LIB)
 #endif
 #ifdef _WIN32
 extern "C" bool vk_fsr3_available(void);
-extern "C" bool vk_fsr4_available(void);
 extern "C" bool vk_xess_available(void);
 extern "C" bool vk_dlss_available(void);   // runtime/nvn/vulkan/dlss_probe.c
 #endif
@@ -1249,6 +1280,10 @@ void menu_live_status_text(char *out, size_t cap, float fps) {
 #endif
 }
 
+#ifndef __APPLE__
+extern "C" bool vk_leiasr_available(void);      // (nvn/vulkan/leiasr.c: the LeiaSR runtime is installed)
+extern "C" const char *vk_leiasr_status(void);  // (why the LeiaSR mode fell back to the flat picture, or "")
+#endif
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
     opt_begin("##video", scale);
@@ -1419,6 +1454,9 @@ static void tab_display(void) {
     opt_toggle("Clean Snapshot Mode", &g_settings.snapshot_clean, false,
                "Hides Snapshot Mode's white frame and its button guide, for screenshots without any HUD. Its controls "
                "(filters, zoom, tilt) still work. Changes at once.");
+    opt_toggle("Tutorial videos", &g_settings.tutorial_videos, true,
+               "The game's tutorial videos in the lower-right corner, such as a new move when it first appears. Off: "
+               "they are not drawn; the game's tutorial text and button prompts stay. Changes at once.");
     opt_int_slider("Snapshot Mode camera speed", &g_settings.snapshot_camera, 10, 200, 5, 100, "%d%%",
                    "How fast the right stick and the mouse turn the camera in Snapshot Mode, on top of their own speeds: "
                    "the game's camera sensitivity doesn't count there. Lower to line up a picture. Changes at once.");
@@ -1434,6 +1472,61 @@ static void tab_display(void) {
     opt_toggle("Dynamic resolution", &g_settings.game_dynres, false,
                "On: as on the Switch - the game lowers its resolution when frames take long. Off: always its full "
                "resolution (sharper; needs a fast enough GPU or a higher power limit). Applies at the next start.");
+#endif
+#ifndef __APPLE__
+    // Stereoscopic 3D (runtime/hle/odyssey_stereo.c: the scene drawn twice a frame from two cameras; nvn/vulkan/exec.c
+    // the two pictures in the window; nvn/vulkan/leiasr.c and leiasr_linux.c the Leia SR weaver)
+    opt_section("3D display");
+    {
+        static const char *modes[] = {"Off", "Side by side", "Over / under", "LeiaSR (SpatialLabs, Odyssey 3D)", "Side by side, full width"};
+        bool avail[STEREO_COUNT] = {true, true, true, vk_leiasr_available(), true};
+        std::string d = tr("Stereoscopic 3D: the scene is drawn twice a frame, once from each eye - a true second camera, so "
+                           "shadows, lighting, fog and the depth of every effect are right in both eyes; the HUD sits at the "
+                           "screen's depth. About twice the GPU work of 2D. Side by side / Over / under: each eye's picture in "
+                           "half the window, for 3D TVs, projectors and viewers that take those formats (choose the matching "
+                           "input on the display). Side by side, full width: nothing is squeezed, for a window or screen "
+                           "twice as wide (3D glasses at 3840x1080). LeiaSR: woven for an Acer SpatialLabs or Samsung Odyssey 3D screen by its own "
+                           "runtime's eye tracking (its software must be running; borderless or windowed mode). Frame "
+                           "generation is off while 3D is on. Changes at once.");
+        const char *st = vk_leiasr_status();
+        if (g_settings.stereo_mode == STEREO_LEIASR && st && *st) d += std::string("\n\n") + tr("LeiaSR: ") + st;
+#ifdef __linux__
+        else if (!avail[STEREO_LEIASR]) d += std::string("\n\n") + tr("LeiaSR needs Leia's LeiaSR runtime for Linux installed (x86-64, 1.39 or later).");
+#else
+        else if (!avail[STEREO_LEIASR]) d += std::string("\n\n") + tr("LeiaSR needs the SpatialLabs or Samsung Odyssey 3D software installed.");
+#endif
+        opt_choice_avail("3D display", &g_settings.stereo_mode, modes, STEREO_COUNT, STEREO_OFF, d.c_str(), avail);
+    }
+    if (!g_settings.stereo_mode) opt_disable_next();
+    opt_slider("3D depth", &g_settings.stereo_depth, 0.1f, 6.0f, 0.1f, 1.5f, "%.1f%%",
+               "How far apart the two eyes' pictures are: the parallax of the far distance, as a share of the picture's "
+               "width. 1.5% suits a monitor at arm's length; a TV across the room takes 2-3%. Too much strains the eyes: "
+               "the far distance should never be wider apart than your own eyes (6.5 cm) on the screen.");
+    if (!g_settings.stereo_mode) opt_disable_next();
+    opt_toggle("Auto convergence", &g_settings.stereo_auto_converge, true,
+               "On: the screen plane follows what the camera looks at - Mario in play, whatever a cutscene frames - eased "
+               "over a third of a second, snapping at a camera cut, so the depth stays comfortable through camera moves and "
+               "cutscenes. Off: a fixed distance (Screen distance below).");
+    if (!g_settings.stereo_mode || !g_settings.stereo_auto_converge) opt_disable_next();
+    opt_int_slider("Screen depth", &g_settings.stereo_converge_scale, 50, 200, 5, 100, "%d%%",
+                   "With Auto convergence: where the screen plane sits, as a share of the camera target's distance. 100%: "
+                   "Mario at the screen. Under 100%: Mario and the ground near him stand out in front of the screen. Over "
+                   "100%: everything sits behind it (the most comfortable for long sessions).");
+    if (!g_settings.stereo_mode || g_settings.stereo_auto_converge) opt_disable_next();
+    opt_int_slider("Screen distance", &g_settings.stereo_convergence, 100, 20000, 50, 1000, "%d",
+                   "Without Auto convergence: the distance of the screen plane in the game's units (Mario is about 160 tall; "
+                   "the camera usually follows him from 800-1500 away). Nearer things stand out of the screen, farther ones "
+                   "sit behind it.");
+    if (!g_settings.stereo_mode) opt_disable_next();
+    opt_toggle("3D at the full frame rate", &g_settings.stereo_full_rate, false,
+               "Off: the two eyes share the frame rate you chose - a 3D picture every second frame (165 FPS: 82 3D pictures a "
+               "second), never fewer than 60. The game then draws as much each second as it does in 2D, and holds its rate "
+               "wherever 2D does. On: a 3D picture every frame, which draws everything twice as often - smoother where the PC "
+               "keeps up, and uneven where it doesn't.");
+    if (!g_settings.stereo_mode) opt_disable_next();
+    opt_toggle("Swap eyes", &g_settings.stereo_swap_eyes, false,
+               "The left eye's picture on the right and the other way round, for a display or viewer that expects them "
+               "that way. If the 3D looks inside out (far things in front), turn this on.");
 #endif
 #ifndef __APPLE__
     // HDR (nvn/vulkan/device.c: an HDR10 window; maxwell/translate.c comp_main: the game's highlights kept above its
@@ -1628,7 +1721,7 @@ static void tab_graphics(void) {
                                       "screen's for a sharper picture (supersampling)."), at);
         if (g_settings.res_mode == RES_DYNAMIC && n >= 0 && (size_t)n < sizeof d)
             snprintf(d + n, sizeof d - n, tr_fmt(" Dynamic: %.0f%% of the display right now."), output_scale_dynamic_factor() * 100);
-#ifndef __APPLE__  // (temporal upscaling: Windows, and FSR 2 on Linux)
+#ifndef __APPLE__  // (temporal upscaling: Windows, and FSR 2 / 3.1 on Linux)
         if (vk_temporal_enabled()) {
             snprintf(d, sizeof d, "%s\n\n%s", tr("Your screen's resolution lets the temporal upscaler choose its usual input size. A fixed resolution overrides that "
                      "size. At or above the display resolution, upscaling is bypassed. Native AA/DLAA applies at equal sizes."), at);
@@ -1692,7 +1785,7 @@ static void tab_graphics(void) {
         // too (it was a row of its own under Internal resolution); the temporal ones follow in TEMPORAL_* order.
         // Those this PC can't run are skipped and named (opt_choice_avail).
         static const char *methods[] = {"Off", "AMD FSR 1", "NVIDIA DLSS", "AMD FSR 3.1", "AMD FSR 4 (Beta)", "Intel XeSS (Beta)", "AMD FSR 2"};
-        bool avail[] = {true, true, vk_dlss_available(), vk_fsr3_available(), vk_fsr4_available(), vk_xess_available(), vk_fsr2_available()};
+        bool avail[] = {true, true, vk_dlss_available(), vk_fsr31_any(), vk_fsr4_available(), vk_xess_available(), vk_fsr2_available()};
         int m = !g_settings.temporal_off ? g_settings.temporal_backend + 2 : g_settings.upscaler == UPSCALE_FSR1 ? 1 : 0;
         opt_next_dropdown();
         mem_note_pixels("Graphics memory for a temporal upscaler (DLSS, FSR, XeSS):", 40, true);
@@ -1736,7 +1829,7 @@ static void tab_graphics(void) {
                        "The HUD can shimmer slightly on generated frames.", fg_avail)) {
             if (was == FG_FSR || g_settings.frame_gen == FG_FSR) vk_request_swapchain_remake();
         }
-        if (g_settings.frame_gen == FG_FSR && g_settings.low_latency > 0) {
+        if (g_settings.frame_gen == FG_FSR && g_settings.low_latency > 0 && vk_gpu_is_nvidia()) {
             opt_disable_next();
             opt_action("Frame generation note", "Reflex + AMD FSR FG",
                        "NVIDIA Reflex is active alongside AMD FSR Frame Generation. If pacing feels uneven, turn Low latency off or use DLSS Frame Generation.");
@@ -1767,7 +1860,7 @@ static void tab_graphics(void) {
         const char *status = *settings_temporal_mode() == DLSS_OFF ? "Off" : backend == TEMPORAL_FSR2 ?
             (vk_fsr2_available() ? "FSR 2" : "Regular rendering") : backend == TEMPORAL_XESS ?
             (vk_xess_available() ? "XeSS" : "Regular rendering") : backend == TEMPORAL_FSR4 && vk_fsr4_available() ? "FSR 4 ML" :
-            vk_fsr3_available() ? (backend == TEMPORAL_FSR4 ? "FSR 3.1 fallback" : "FSR 3.1") : "Regular rendering";
+            vk_fsr31_any() ? (backend == TEMPORAL_FSR4 ? "FSR 3.1 fallback" : "FSR 3.1") : "Regular rendering";
         temporal_live_status_row(status);
     } else {
         static const char *modes[] = {"Off", "DLAA", "Quality", "Balanced", "Performance"};
@@ -1799,42 +1892,52 @@ static void tab_graphics(void) {
             g_settings.fsr1_sharpness = (int)amount;
     }
 #elif !defined(__APPLE__)
-    // Linux / Steam Deck: AMD FSR 2, run by our own code (runtime/nvn/vulkan/fsr2.c) - the vendors' other runtimes are
-    // Windows DLLs. It shares FSR 3.1's mode and sharpness settings.
+    // Linux / Steam Deck: AMD FSR 2 and 3.1, run by our own code (runtime/nvn/vulkan/fsr2.c, fsr31.c) - the vendors'
+    // runtimes are Windows DLLs. They share one mode and sharpness. FSR 4, with its own, only when the player has a library
+    // for it (ODYSSEY_FSR4_LIB: fsr3_sdk.c); without one it isn't listed, and FSR 4 in the settings is drawn by 3.1.
     opt_section("Upscaling");
-    {   // Off, AMD FSR 1 (spatial: settings upscaler), AMD FSR 2 (temporal)
-        static const char *methods[] = {"Off", "AMD FSR 1", "AMD FSR 2"};
-        bool avail[] = {true, true, vk_fsr2_available()};
-        int m = !g_settings.temporal_off && g_settings.temporal_backend == TEMPORAL_FSR2 ? 2 : g_settings.upscaler == UPSCALE_FSR1 ? 1 : 0;
+    bool fsr4 = vk_fsr4_available();
+    int backend = g_settings.temporal_backend == TEMPORAL_FSR2 ? TEMPORAL_FSR2 :
+                  g_settings.temporal_backend == TEMPORAL_FSR4 && fsr4 ? TEMPORAL_FSR4 : TEMPORAL_FSR3;
+    bool temporal = !g_settings.temporal_off && g_settings.temporal_backend != TEMPORAL_DLSS && g_settings.temporal_backend != TEMPORAL_XESS;
+    {   // Off, AMD FSR 1 (spatial: settings upscaler), AMD FSR 2, AMD FSR 3.1, AMD FSR 4 (temporal)
+        static const char *methods[] = {"Off", "AMD FSR 1", "AMD FSR 2", "AMD FSR 3.1", "AMD FSR 4 (Beta)"};
+        bool avail[] = {true, true, vk_fsr2_available(), vk_fsr31_any(), fsr4};
+        int m = temporal ? (backend == TEMPORAL_FSR2 ? 2 : backend == TEMPORAL_FSR4 ? 4 : 3) : g_settings.upscaler == UPSCALE_FSR1 ? 1 : 0;
         opt_next_dropdown();
-        if (opt_choice_avail("Upscale method", &m, methods, 3, 0,
+        if (opt_choice_avail("Upscale method", &m, methods, fsr4 ? 5 : 4, 0,
                              "How the picture is upscaled to the window. Off: the game renders plainly at the internal "
                              "resolution and is scaled with plain bilinear filtering. AMD FSR 1: edge-aware upscaling and "
-                             "sharpening of each frame - set Internal resolution below your screen's (75% for example). AMD FSR 2: "
-                             "temporal upscaling and anti-aliasing - the game renders fewer pixels and FSR 2 rebuilds the picture "
-                             "at the display resolution from several frames, sharper than a plain upscale. Changes during play.",
+                             "sharpening of each frame - set Internal resolution below your screen's (75% for example). AMD FSR 2 "
+                             "and 3.1: temporal upscaling and anti-aliasing - the game renders fewer pixels and FSR rebuilds the "
+                             "picture at the display resolution from several frames, sharper than a plain upscale. FSR 3.1 is the "
+                             "newer one: steadier, with less ghosting. Changes during play.",
                              avail)) {
-            g_settings.temporal_off = m != 2;
+            g_settings.temporal_off = m < 2, temporal = m >= 2;
             g_settings.upscaler = m == 1 ? UPSCALE_FSR1 : UPSCALE_BILINEAR;
-            if (m == 2) {
-                g_settings.temporal_backend = TEMPORAL_FSR2;
-                if (g_settings.fsr3_mode == DLSS_OFF) g_settings.fsr3_mode = DLSS_QUALITY;
+            if (m >= 2) {
+                g_settings.temporal_backend = backend = m == 2 ? TEMPORAL_FSR2 : m == 4 ? TEMPORAL_FSR4 : TEMPORAL_FSR3;
+                int *mode = m == 4 ? &g_settings.fsr4_mode : &g_settings.fsr3_mode;
+                if (*mode == DLSS_OFF) *mode = DLSS_QUALITY;
                 if (g_settings.res_mode == RES_Q75 || g_settings.res_mode == RES_Q50 || g_settings.res_mode == RES_Q25)
                     g_settings.res_mode = RES_DISPLAY;
             }
         }
     }
-    if (!g_settings.temporal_off && g_settings.temporal_backend == TEMPORAL_FSR2) {
+    if (temporal) {
         static const char *modes[] = {"Off", "Native AA", "Quality", "Balanced", "Performance"};
+        bool two = backend == TEMPORAL_FSR2, four = backend == TEMPORAL_FSR4;
         opt_next_dropdown();
-        opt_choice("FSR 2 mode", &g_settings.fsr3_mode, modes, DLSS_MODE_COUNT, DLSS_QUALITY,
+        opt_choice(two ? "FSR 2 mode" : four ? "FSR 4 mode" : "FSR 3.1 mode", four ? &g_settings.fsr4_mode : &g_settings.fsr3_mode, modes, DLSS_MODE_COUNT, DLSS_QUALITY,
                    "Native AA (100%), Quality (66.7% / 1.5x), Balanced (58.8% / 1.7x) and Performance (50% / 2x) per "
                    "axis. Changes during play.");
         temporal_fixed_res_note();
-        temporal_live_status_row(vk_fsr2_available() ? "FSR 2" : "Regular rendering");
-        float strength = (float)g_settings.fsr3_sharpness;
+        temporal_live_status_row(two ? (vk_fsr2_available() ? "FSR 2" : "Regular rendering") : four ? "FSR 4 ML" :
+                                 vk_fsr31_any() ? "FSR 3.1" : "Regular rendering");
+        int *sharpness = four ? &g_settings.fsr4_sharpness : &g_settings.fsr3_sharpness;
+        float strength = (float)*sharpness;
         if (opt_slider("FSR sharpness", &strength, 0, 100, 10, 20, "%g%%", "Reconstruction sharpening (RCAS). 0% bypasses it."))
-            g_settings.fsr3_sharpness = (int)strength;
+            *sharpness = (int)strength;
     } else if (g_settings.upscaler == UPSCALE_FSR1) {
         float amount = (float)g_settings.fsr1_sharpness;
         if (opt_slider("Sharpness", &amount, 0, 100, 10, 90, "%g%%", "FSR 1 RCAS sharpening. 0% bypasses the pass."))
@@ -1892,6 +1995,11 @@ static void tab_graphics(void) {
                    "hides the shadow maps' stair steps. The softness stays the same at every Shadow quality. Costs a "
                    "little GPU time. Switch: as on the Switch. Changes at once (its shaders are made as they're first "
                    "drawn).", false);
+        static const char *sw[] = {"Off", "Switch"};
+        opt_choice("Shadows on walls", &g_settings.shadow_walls, sw, 2, 0,
+                   "On the Switch, the shadow under Mario also runs down the wall below him as a dark strip when he "
+                   "stands at an edge or hangs from it. Off: it stays on the ground. The same for everyone else's "
+                   "shadow. Changes at once.", false);
         // (shown Switch / Off / High - the owner's order; stored as before: 0 Switch, 1 High, 2 Off)
         static const char *bq[] = {"Switch", "Off", "High"};
         static const int bq_value[] = {0, 2, 1};
@@ -1924,7 +2032,19 @@ static void tab_graphics(void) {
                    "to about 60 FPS); High costs nothing there. The landscape itself is unchanged. Switch: as on the Switch. Changes "
                    "at once.",
                    false);
+        static const char *fa[] = {"Switch", "Medium", "Smooth"};
+        opt_choice("Distant animation", &g_settings.far_anim, fa, 3, 0,
+                   "How often characters farther away get a new pose. The game animates them in steps by their distance "
+                   "(every 2nd to every 15th frame: the citizens of New Donk City walk in jerks). Medium: smooth twice as "
+                   "far, then every 2nd to 4th frame. Smooth: every character every frame. No clear cost was measured in New "
+                   "Donk City (Draw distance Very high, the same spot: 59 FPS with Switch, 58 with Smooth). Switch: as on "
+                   "the Switch. Changes at once.",
+                   false);
     }
+    opt_toggle("Characters fade near the camera", &g_settings.npc_fade, true,
+               "The game dissolves townspeople and other characters when the camera comes close to them, so that they don't "
+               "block the view of Mario. Off: they stay as they are; one right in front of the camera then covers the "
+               "picture, or shows its inside. On: as on the Switch. Changes at once.");
     opt_toggle("Motion blur", &g_settings.motion_blur, true,
                "The game blurs the picture a little while the camera turns. Off: the picture stays sharp while it turns. "
                "On: as on the Switch. Changes at once.");
@@ -1980,7 +2100,7 @@ static void draw_preset_strip(float scale) {
                 g_settings.game_dynres = false; g_settings.frame_rate = FPS_60;
                 g_settings.antialias = AA_OFF; g_settings.temporal_off = true;
                 g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
-                g_settings.shadow_quality = 0; g_settings.shadow_distance = 0; g_settings.shadow_soft = 0;
+                g_settings.shadow_quality = 0; g_settings.shadow_distance = 0; g_settings.shadow_soft = 0; g_settings.shadow_walls = 1;
                 g_settings.texture_detail = 0; g_settings.draw_distance = 0; g_settings.aniso = ANISO_GAME;
                 g_settings.bloom_quality = 0; g_settings.ambient_occlusion = 0; g_settings.hud_quality = 0;
                 g_settings.motion_blur = true; g_settings.deband = false;
@@ -1989,7 +2109,7 @@ static void draw_preset_strip(float scale) {
                 g_settings.game_dynres = false; g_settings.frame_rate = FPS_60;
                 g_settings.antialias = AA_SMAA; g_settings.temporal_off = true;
                 g_settings.upscaler = UPSCALE_BILINEAR; g_settings.frame_gen = FG_OFF;
-                g_settings.shadow_quality = 1; g_settings.shadow_soft = 1; g_settings.aniso = 16;
+                g_settings.shadow_quality = 1; g_settings.shadow_soft = 1; g_settings.shadow_walls = 0; g_settings.aniso = 16;
                 g_settings.bloom_quality = 1; g_settings.ambient_occlusion = 1; g_settings.draw_distance = 1;
                 g_settings.hud_quality = 1; g_settings.deband = true; g_settings.early_fences = 1;
                 g_settings.fast_arrival = true;
@@ -2046,8 +2166,31 @@ static void tab_performance(void) {
                    "default. If you see flickering or broken objects, turn it off.");
         g_settings.early_fences = on;
     }
+#ifndef __APPLE__
+    {   // (nvn/objects.c nvnQueuePresentTexture)
+        static const char *rn[RESERVE_COUNT] = {"Off", "Automatic", "Always"};
+        opt_choice("Hide stutters", &g_settings.frame_reserve, rn, RESERVE_COUNT, RESERVE_AUTO,
+                   "The game works a little ahead of the screen. When one frame takes long - the game saves, an area sets "
+                   "up - the finished ones cover for it and the picture keeps moving evenly. The price is delay: a button "
+                   "shows one frame (1/60 s) later, up to three for a few seconds after a load or a stutter. Always: at "
+                   "least two frames all the time. Not used with frame generation, low latency (Reflex, Anti-Lag) or 3D.", false);
+    }
+#endif
 #ifdef _WIN32
-    {   // NVIDIA Reflex (sl_glue.cpp): the CPU waits just before a frame instead of queuing ahead - less input delay
+    if (vk_gpu_is_amd()) {  // (nvn/vulkan/antilag.c: Windows only)
+        static const char *lln[] = {"Off", "On"};
+        int v = g_settings.low_latency != 0;
+        if (!vk_antilag_available()) opt_disable_next();
+        if (opt_choice("Low latency (AMD Anti-Lag 2)", &v, lln, 2, 0,
+                       vk_antilag_available() ? "Less delay between your input and the picture where the graphics card is the limit: the game "
+                                          "starts each frame as late as it can. No difference while the card easily keeps up with the "
+                                          "frame rate limit. Not used with FSR frame generation. Applies the next time the game starts."
+                                        : "This card's driver doesn't have it: AMD's newer ones do."))
+            g_settings.low_latency = v;
+    }
+#endif
+#ifdef _WIN32
+    if (!vk_gpu_is_amd()) {   // NVIDIA Reflex (sl_glue.cpp): the CPU waits just before a frame instead of queuing ahead - less input delay
         static const char *lln[] = {"Off", "On", "On + Boost"};
         bool nv = vk_gpu_is_nvidia();
         if (!nv) opt_disable_next();
@@ -2070,9 +2213,7 @@ static void tab_performance(void) {
         int pos = 3;  // default 60 FPS
         for (int i = 0; i < FPS_COUNT; i++) if (order[i] == g_settings.frame_rate) pos = i;
         static std::string fps_desc;
-        fps_desc = std::string(tr("Experimental above 60: on game version 1.4.1 the extra frames repeat the game's 60 updates "
-                                  "for now, so motion still looks like 60; on 1.0.0 Mario and the camera move in between."))
-                   + "\n\n" + tr(
+        fps_desc = std::string(tr("Experimental above 60.")) + "\n\n" + tr(
                    "Above 60, the game draws that many frames per second, each a real frame showing Mario, the camera and "
                    "the world where they are at that moment (no generated in-between images); gameplay itself - physics, "
                    "enemies, timers - keeps the game's own 60 steps a second, as it was made. 30 / 40 / 45 FPS caps save "
@@ -2084,6 +2225,13 @@ static void tab_performance(void) {
             if (g_settings.frame_gen == FG_FSR && prev_fps != g_settings.frame_rate) vk_request_swapchain_remake();
         }
     }
+#ifdef __linux__
+    opt_toggle("VRR pacing", &g_settings.vrr_pacing, false,
+               "Above 60 FPS the game draws for fixed points of a 120 Hz clock: a frame that takes a little longer is shown a "
+               "whole point later, and movement jerks. On: the camera and the characters are drawn for the time that really "
+               "passed, and a late frame is shown as soon as it is done, so a G-Sync / FreeSync screen can follow it. Gameplay "
+               "and controls keep their 60 updates a second. Works at 120 FPS, without frame generation and 3D. Changes at once.");
+#endif
 #endif
     opt_section("Performance overlay");
     opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
@@ -2162,6 +2310,14 @@ static void tab_performance(void) {
                    "at the next start.", false);
     }
     opt_section("Experimental");
+#ifdef _WIN32
+    if (plat_big_cache_there()) {  // (platform/windows.c)
+        if (opt_toggle("Prefer the cores with the big cache", &g_settings.big_cache_cores, false,
+                       "Your processor has two groups of cores and only one of them has the big cache (3D V-Cache). On: the "
+                       "game runs on that one, which can give more FPS in busy places. Changes at once."))
+            plat_big_cache_cores(g_settings.big_cache_cores);
+    }
+#endif
     {
         bool rt_pend = !g_setup.load() && settings_record_thread_at_start() != g_settings.record_thread;
         static const int rv[] = {1, 0};
@@ -2206,9 +2362,13 @@ static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
     opt_section("Sound");
     float pct = roundf(g_settings.volume * 100);
-    if (opt_slider("Volume", &pct, 0, 200, 5, 100, "%g%%",
-                   "The game's volume. 100% is the game's own level; above it, louder."))
+    if (opt_slider("Master volume", &pct, 0, 200, 5, 100, "%g%%",
+                   "The volume of the whole game. Music and sound effects are set on top of it."))
         g_settings.volume = pct / 100.0f;
+    opt_int_slider("Music", &g_settings.volume_music, 0, 200, 5, 100, "%d%%",
+                   "The game's music, the title screen and the radio, on top of the master volume.");
+    opt_int_slider("Sound effects & voices", &g_settings.volume_sfx, 0, 200, 5, 100, "%d%%",
+                   "Footsteps, menu sounds, hits and characters' voices, on top of the master volume.");
     {
         // (until one is picked: what the sound device has - 5.1 with 6 or more channels)
         static const int av[] = {AUDIO_OUT_STEREO, AUDIO_OUT_SURROUND};
@@ -2234,8 +2394,8 @@ static void tab_audio(void) {
 
 // The online mod's server (runtime/smooit.h, settings smoo_server): smoo.it's public list, one row that starts the
 // download in the background and one refresh button. "Ask in the game" (the first choice, the empty setting) is
-// today's behaviour: the mod's own keyboard asks for the address. Picking a server only sets what the keyboard is
-// filled in with - the mod keeps its own copy in its save, so it is switched from the mod's menu, with this prefill.
+// today's behaviour: the mod's own keyboard asks for the address. A picked server is given to the mod at the next start
+// (main.c give_mod_server), once: the mod keeps it in its own save, and its own menu can still change it.
 static void online_server_rows(void) {
     const char *cur = g_settings.smoo_server;
     if (!g_settings.online) {
@@ -2276,9 +2436,13 @@ static void online_server_rows(void) {
     else if (status[0]) snprintf(extra, sizeof extra, "\n\n%s", status);
     char desc[1400];
     snprintf(desc, sizeof desc,
-             "The list comes from smoo.it. The online mod asks for a server the first time and keeps it in its save. "
-             "To switch later, pick one here and then use the mod's own menu (pause menu -> the mod's settings -> "
-             "Change Server IP / Port): the keyboard comes filled in.%s%s",
+             "The list comes from smoo.it. %s%s%s",
+             !codemod_state()->mod || codemod_state()->mod->reads_server
+                 ? "The game joins the server you pick from its next start. The mod's own menu (pause menu -> the mod's "
+                   "settings) can switch while you play; what you choose there stays until you pick another server or save "
+                   "profile here."
+                 : "This build of the mod asks for the server in the game: its keyboard is filled in with your pick. To "
+                   "change it later, use the mod's own menu (pause menu -> the mod's settings).",
              cur[0] && sel == 0 ? "\n\nThe server saved now isn't in the list." : "", extra);
     int choice = sel;
     opt_next_dropdown();
@@ -2289,6 +2453,7 @@ static void online_server_rows(void) {
             const SmooServer *s = &srv[order[choice - 1]];
             snprintf(g_settings.smoo_server, sizeof g_settings.smoo_server, "%s:%d", s->host, s->port);
         }
+        g_settings.smoo_server_used[0] = 0;
         settings_save();
     }
     {   // One's own server, not in smoo.it's list (#266): "host:port" (the mod's port 1027 when none is given). Only
@@ -2297,19 +2462,19 @@ static void online_server_rows(void) {
         if (!opt_text_editing("Custom server")) snprintf(typed, sizeof typed, "%s", sel == 0 ? cur : "");
         if (opt_text("Custom server", typed, sizeof typed, "host:port",
                      "Your own server, or one that isn't in the list: its address and port, e.g. 192.168.1.20:1027 "
-                     "(1027 when no port is given). Then, as with a picked server, the mod's keyboard comes filled in "
-                     "with it. Empty: ask in the game.")) {
+                     "(1027 when no port is given). Used from the next start. Empty: ask in the game.")) {
             char host[96];
             int port = 1027;
             const char *colon = strrchr(typed, ':');
             size_t hl = colon ? (size_t)(colon - typed) : strlen(typed);
             snprintf(host, sizeof host, "%.*s", (int)(hl < sizeof host ? hl : sizeof host - 1), typed);
             if (colon) port = atoi(colon + 1);
-            bool ok = host[0] && strlen(host) < SMOOIT_HOST_MAX && port > 0 && port < 65536 && !strchr(host, ' ') &&
+            bool ok = smooit_host_ok(host) && port > 0 && port < 65536 &&
                       (strchr(host, '.') || !strcmp(host, "localhost"));
             if (!typed[0]) g_settings.smoo_server[0] = 0, settings_save();
             else if (ok) {
                 snprintf(g_settings.smoo_server, sizeof g_settings.smoo_server, "%s:%d", host, port);
+                g_settings.smoo_server_used[0] = 0;
                 settings_save();
             }  // (not an address: the saved one stays, and the row shows it again)
         }
@@ -2387,11 +2552,11 @@ static void online_section(void) {
     } else {
         snprintf(value, sizeof value, "%s", tr("Not downloaded"));
     }
-    const char *credit = tr("SMOO-Plus is by its authors, under the MIT licence. This copy comes from their GitHub "
+    const char *credit = tr("SMOO-Plus is by its authors, under the MIT licence. This copy comes from the recomp fork's GitHub "
                             "release (github.com/mitch030504/SMOO-Plus/releases); the zip and the code in it are checked "
                             "against the release's SHA-256 before anything is used.");
     if (busy) {
-        snprintf(sdesc, sizeof sdesc, tr("Downloading SMOO-Plus (about 2.5 MB) from its authors' GitHub release, in the "
+        snprintf(sdesc, sizeof sdesc, tr("Downloading SMOO-Plus (about 4 MB) from the recomp fork's GitHub release, in the "
                                          "background, so the game doesn't pause. Nothing is installed until the whole "
                                          "download is checked.\n\n%s"), credit);
     } else if (st.state == SMOO_INSTALL_FAILED) {
@@ -2403,8 +2568,8 @@ static void online_section(void) {
         else if (own)
             snprintf(which, sizeof which, tr("Your copy in mods/ runs instead (%s)."), own->code_name);
         else if (dl_state == MOD_CODE_NEEDS_GAME)
-            snprintf(which, sizeof which, "%s", tr("It needs game 1.0.0, and these game files are another version, so it "
-                                                   "can't run."));
+            snprintf(which, sizeof which, "%s", tr("It is for another version of the game than these files, so it can't "
+                                                   "run."));
         else if (codemod_state()->downloaded)
             snprintf(which, sizeof which, "%s", tr("The downloaded copy runs with the game's own code at this start."));
         else if (dl_state == MOD_CODE_ACTIVE || dl_state == MOD_CODE_NEEDS_ONLINE)
@@ -2413,15 +2578,15 @@ static void online_section(void) {
         else
             snprintf(which, sizeof which, "%s", tr("The game can't run this copy; the log says why."));
         // (its name and version: the release runtime/codemod.h pins, the only one the app installs)
-        snprintf(sdesc, sizeof sdesc, "%s %s\n\n%s", CODEMOD_SMOO_NAME ".", which, credit);
+        snprintf(sdesc, sizeof sdesc, "%s. %s\n\n%s", codemod_smoo_pin(rt_data_root())->name, which, credit);
     } else {
         snprintf(sdesc, sizeof sdesc, tr("Not downloaded yet. With Online multiplayer (SMOO-Plus) on, the game downloads it "
-                                         "(about 2.5 MB); you can also put a release in mods/ yourself.\n\n%s"), credit);
+                                         "(about 4 MB); you can also put a release in mods/ yourself.\n\n%s"), credit);
     }
     opt_disable_next();
     opt_action("SMOO-Plus", value, sdesc);
     if (!busy && st.state == SMOO_INSTALL_FAILED) {
-        if (opt_action("Retry the download", "", tr("Downloads SMOO-Plus again from its authors' GitHub release, in the "
+        if (opt_action("Retry the download", "", tr("Downloads SMOO-Plus again from the recomp fork's GitHub release, in the "
                                                      "background. Nothing is installed until the whole download is "
                                                      "checked.")))
             smoo_install_retry(rt_data_root());
@@ -2453,9 +2618,9 @@ static void tab_mods(float scale) {
                       "If two mods change the same file, the one higher in the list wins.\n\nCode mods: IPS and pchtxt "
                       "patches in a mod's exefs folder work (mods/<Mod name>/exefs/...) - switching one on or off "
                       "rebuilds the patched parts of the game code at the next start. Of the mods that add their own "
-                      "program (subsdk), the known SMOO-Plus builds for game 1.0.0 run with Online multiplayer "
-                      "(SMOO-Plus) on: on Linux every known release; on Windows and macOS only the recomp fork's "
-                      "SR-1.0.0 build. Online play is in the Online section below, which downloads that build for you - a "
+                      "program (subsdk), the known SMOO-Plus builds run with Online multiplayer (SMOO-Plus) on, "
+                      "each for its own version of the game: on Linux every known release; on Windows and macOS only the "
+                      "recomp fork's builds. Online play is in the Online section below, which downloads that build for you - a "
                       "SMOO-Plus release put in this folder still works, and wins over the downloaded one. Other subsdk "
                       "mods can't be used, and while one of these runs, IPS / pchtxt patches are left out.";
     opt_begin("##mods", scale);
@@ -2472,7 +2637,7 @@ static void tab_mods(float scale) {
         bool code = m->code_state != MOD_CODE_NONE;
         if (code) {
             if (m->code_state == MOD_CODE_ACTIVE) {
-                k += snprintf(d + k, sizeof d - k, "A code mod: %s, for game 1.0.0.\n\n", m->code_name);
+                k += snprintf(d + k, sizeof d - k, "A code mod: %s, for game %s.\n\n", m->code_name, m->code_game);
                 if (m->code_blocked)
                     k += snprintf(d + k, sizeof d - k, "Another code mod is on, and only one can run: while both are on, "
                                   "neither does. Switch one off.\n\n");
@@ -2481,16 +2646,15 @@ static void tab_mods(float scale) {
                                   // (a code mod that reaches a server: the Online setting lets it, off as the vanilla Switch)
                                   m->on && !g_settings.online ? " It needs Online multiplayer (SMOO-Plus) on (Settings > Online) to reach a server." : "");
             } else if (m->code_state == MOD_CODE_NEEDS_GAME) {
-                k += snprintf(d + k, sizeof d - k, "A code mod: %s. It needs game 1.0.0, and these game files are "
-                              "another version, so it can't run.\n\n", m->code_name);
+                k += snprintf(d + k, sizeof d - k, "A code mod: %s. It needs game %s, and these game files are "
+                              "another version, so it can't run.\n\n", m->code_name, m->code_game);
             } else if (m->code_state == MOD_CODE_NEEDS_OS) {
                 k += snprintf(d + k, sizeof d - k, tr_fmt("A code mod: %s. This build of it can't run on %s (its memory "
                               "mapping needs Linux); the recomp fork's build of the same release can.\n\n"), m->code_name,
                               mods_code_os() == CODEMOD_OS_WINDOWS ? "Windows" : "macOS");
             } else if (m->code_state == MOD_CODE_NEEDS_ONLINE) {
                 k += snprintf(d + k, sizeof d - k, "A code mod: %s. It needs Online multiplayer (SMOO-Plus) on - Settings > "
-                              "Online - so its code doesn't run; the game code is the original's, and this mod's own files "
-                              "still apply.\n\n", m->code_name);
+                              "Online. Until then neither its code nor its files are used.\n\n", m->code_name);
             } else if (m->code_state == MOD_CODE_OTHER) {
                 k += snprintf(d + k, sizeof d - k, "A code mod, but not one this version can run (only subsdk4, as the "
                               "online mod's).\n\n");
@@ -2498,6 +2662,8 @@ static void tab_mods(float scale) {
                 k += snprintf(d + k, sizeof d - k, "A code mod this version doesn't know: its code can't be used, and "
                               "the game code is recompiled from the original game on your PC.\n\n");
             }
+            if (m->on && m->romfs && mods_refused(m) && m->code_state != MOD_CODE_NEEDS_ONLINE)  // (that text says it)
+                k += snprintf(d + k, sizeof d - k, "%s\n\n", tr("Its files aren't used either."));
         }
         int pfiles = 0, pmine = 0, papplied = m->code ? code_patches_applied(m->id) : 0;
         if (m->code && !code) code_patches_count(m->id, &pfiles, &pmine);
@@ -2551,13 +2717,67 @@ static void tab_mods(float scale) {
     opt_toggle("Extended memory", &g_settings.extended_memory, false,
                "For HD texture packs. On: the game gets up to 8 GB of memory instead of the Switch's 3.25 GB (6 GB on a PC "
                "with less than 12 GB of RAM), and its models and textures get most of it - with or without the pack's own "
-               "memory patch. Without it, a big pack stops the game with a memory error. Off (the default): as on the "
+               "memory patch. Without it, a big pack stops the game with a memory error. On Linux it can lower the frame "
+               "rate a lot in busy places, so turn it on only for a pack that needs it. Off (the default): as on the "
                "Switch. Applies at the next start.");
 #endif
     online_section();
     opt_section("Folder");
     char url[1600];
     if (opt_action("Open mods folder", "", how) && mods_dir_url(url, sizeof url)) SDL_OpenURL(url);
+    opt_end();
+}
+
+// The recordings made with Controls > Record (hle/odyssey_ride.c): one opens to be played or renamed
+static void tab_recordings(float scale) {
+    static std::vector<RideInfo> list;
+    static int serial = -1, frame = -10;
+    static char open[RIDE_NAME_BYTES], edit[RIDE_NAME_BYTES];
+    int now = ImGui::GetFrameCount();
+    if (serial != odyssey_ride_serial() || now - frame > 1) {
+        serial = odyssey_ride_serial();
+        list.resize(RIDE_LIST_MAX);
+        list.resize((size_t)odyssey_ride_list(list.data(), RIDE_LIST_MAX));
+    }
+    frame = now;
+    char how[400];
+    snprintf(how, sizeof how, tr_fmt("%s starts and stops a recording, %s replays the last one played or made. Both can be "
+                                     "changed, and put on a controller button, in Controls."),
+             g_settings.ride_key > 0 ? bind_key_label(g_settings.ride_key) : tr("None"),
+             g_settings.replay_key > 0 ? bind_key_label(g_settings.replay_key) : tr("None"));
+    opt_begin("##recordings", scale);
+    opt_section("Recordings");
+    if (list.empty()) {
+        opt_disable_next();
+        opt_action("No recordings yet", "", how);
+    }
+    for (const RideInfo &r : list) {
+        time_t t = (time_t)r.made;
+        char when[32] = "", value[96], desc[700];
+        if (const struct tm *tm = localtime(&t)) strftime(when, sizeof when, "%Y-%m-%d %H:%M", tm);
+        snprintf(value, sizeof value, "%s, %d:%02d", tr(r.place), r.seconds / 60, r.seconds % 60);
+        snprintf(desc, sizeof desc, "%s\n%s (%s)\n\n%s", when, tr(r.place), r.stage, how);
+        ImGui::PushID(r.name);
+        if (opt_action(r.name, value, desc)) {
+            snprintf(open, sizeof open, "%s", strcmp(open, r.name) ? r.name : "");
+            snprintf(edit, sizeof edit, "%s", r.name);
+        }
+        if (!strcmp(open, r.name)) {
+            opt_indent(1);
+            bool here = odyssey_ride_playable(&r);
+            if (!here) opt_disable_next();
+            if (opt_action("Play", here ? "" : "Only where it was made", desc) && here) {
+                odyssey_ride_play(r.name);
+                set_open(false);
+            }
+            if (opt_text("Rename", edit, sizeof edit, NULL, desc)) {
+                if (odyssey_ride_rename(r.name, edit)) snprintf(open, sizeof open, "%s", edit);
+                else snprintf(edit, sizeof edit, "%s", r.name);
+            }
+            opt_indent(-1);
+        }
+        ImGui::PopID();
+    }
     opt_end();
 }
 
@@ -2622,6 +2842,22 @@ static void tab_system(float scale) {
             if (feed_on()) menu_request_quit();
             else g_quit_prompt = true;
         }
+    }
+
+    opt_section("Save files");
+    {
+        static const char *profiles[] = {"1", "2", "3", "4", "5"};
+        int v = g_settings.save_profile - 1;
+        if (opt_choice("Save profile", &v, profiles, 5, 0,
+                       "Each profile has its own save files, with all of the game's save slots: one per player, or one for "
+                       "playing with mods. Profile 1 has the saves from before. Settings are the same for all. Applies the "
+                       "next time the game starts."))
+            // (each profile's online mod keeps a server of its own: it is given the picked one again)
+            g_settings.save_profile = v + 1, g_settings.smoo_server_used[0] = 0, settings_save();
+        opt_toggle("Own saves for mods", &g_settings.save_per_mods, false,
+                   "With mods on, the game uses saves of their own - one set for each combination of mods, begun as a copy "
+                   "of this profile's - so a modded game never touches your normal saves. With no mods on: the profile's "
+                   "own. Applies the next time the game starts.");
     }
 
     opt_section("Language");
@@ -3096,6 +3332,11 @@ static void tab_about(void) {
                    "Companion - instead of the controller: for controllers whose motion the game can't read itself, such "
                    "as with Steam Input on. When the server stops sending, the controller's own sensors are used again.");
     }
+    if (!plat_is_steam_deck())
+        opt_toggle("Controllers without Steam Input", &g_settings.direct_controllers, false,
+                   "For the game started from Steam: Steam then puts a stand-in controller without a gyro in place of the "
+                   "real one. On: the game reads every controller itself, with its gyro and haptics - the new Steam "
+                   "Controller too - and Steam's button layouts don't apply. Applies at the next start.");
     {   // the virtual amiibo (runtime/hle/nfp.c, #48)
         static const char *names[32];
         int n = nfp_figure_count() < 32 ? nfp_figure_count() : 32;
@@ -3237,6 +3478,9 @@ static void tab_about(void) {
                "confirms (A), right click, Esc or the mouse's Back button goes back (B), the wheel moves up and down (on "
                "the map it zooms). These are the same whatever the buttons are bound to for play. On the map, click a "
                "place to travel there, or hold the left button and drag to move the map. Not while you play.");
+    opt_toggle("Game-style mouse pointer", &g_settings.game_cursor, true,
+               "The mouse pointer in the game's look: red with a white edge, and the menus' cap beside it. Off: the "
+               "system's own arrow.");
     {   // (Auto shows as the icons in use now: the keyboard's after keyboard / mouse use, else the controller's kind)
         static const int vals[] = {PROMPTS_CONTROLLER, PROMPTS_KEYBOARD, PROMPTS_SWITCH, PROMPTS_XBOX, PROMPTS_PLAYSTATION};
         static const char *const names[] = {"Connected controller", "Keyboard and mouse", "Switch", "Xbox", "PlayStation"};
@@ -3250,10 +3494,16 @@ static void tab_about(void) {
                             "controller. Connected controller always shows the connected controller's; Switch, Xbox "
                             "and PlayStation always those.");
     }
+    opt_toggle("Swap A and B in menus", &g_settings.menu_swap_ab, false,
+               "On an Xbox controller, A then confirms and B goes back in the game's menus. The Xbox and PlayStation "
+               "button prompts follow. While you play, the buttons stay as they are.");
     opt_toggle("Skip the start-up controller screen", &g_settings.skip_intro, true,
                "Leaves out the wait on the Joy-Con instructions screen before the title screen. Applies at the next "
                "start. The game's own tips while playing (\"You can also shake the controller\", the Joy-Con videos) "
                "stay, as on the Switch.");
+    opt_toggle("Skip arrival flights", &g_settings.skip_arrivals, false,
+               "Leaves out the camera's flight over a kingdom when you arrive, as if you pressed Skip. The first visit "
+               "to a kingdom still shows it.");
 
     if (!feed_on()) {
     opt_section("Buttons for shake, spin throw and screenshot");
@@ -3415,10 +3665,10 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
     Tab tabs[16];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Prelaunch", -1, true};
-    // 7 clean tabs: Display (0), Graphics (3), Performance (4), Audio (1), Controls (8), Mods & Online (2), System (9).
+    // 8 clean tabs: Display (0), Graphics (3), Performance (4), Audio (1), Controls (8), Recordings (5), Mods & Online (2), System (9).
     // Legacy ODYSSEY_MENU_TAB IDs (10 Updates, 11 Language -> 9 System; 12 Overlay -> 4 Performance) map transparently below.
-    static const char *names[] = {"Display", "Audio", "Mods & Online", "Graphics", "Performance", NULL, NULL, NULL, "Controls", "System"};
-    static const int order[] = {0, 3, 4, 1, 8, 2, 9};
+    static const char *names[] = {"Display", "Audio", "Mods & Online", "Graphics", "Performance", "Recordings", NULL, NULL, "Controls", "System"};
+    static const int order[] = {0, 3, 4, 1, 8, 5, 2, 9};
     for (int i : order) tabs[ntabs++] = {names[i], i, true};
     int cur = 0;  // g_tab / g_tab_request hold ids
     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) cur = i;
@@ -3642,6 +3892,7 @@ static void tabs_body(float scale, void (*prelaunch)(float)) {
     case 1: tab_audio(); break;
     case 2: tab_mods(scale); break;
     case 8: tab_about(); break;
+    case 5: tab_recordings(scale); break;
     case 9: tab_system(scale); break;
     }
     static const char *scroll_test = getenv("ODYSSEY_MENU_SCROLL");  // test hook: page scroll, 0..1
@@ -3902,7 +4153,6 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool, void (*pr
 // hardware's names, the upscaler and resolution, and Mario's position. Each part has its switch (Performance tab).
 #ifdef _WIN32  // (the temporal upscalers are Windows only)
 extern "C" bool vk_temporal_enabled(void);
-extern "C" bool vk_fsr4_available(void);
 #endif
 extern "C" float vk_display_frame_ms(void);
 #define PERF_COLS 18.6f  // the overlay's width in font heights
@@ -4007,16 +4257,14 @@ static void draw_performance(void) {
         const char *up = g_settings.res_mode == RES_MATCH || g_settings.res_mode == RES_DISPLAY ? "Native"
                        : g_settings.upscaler == UPSCALE_FSR1 ? "FSR 1" : "Bilinear";
         const char *aa = g_settings.antialias == AA_SMAA ? "SMAA" : g_settings.antialias == AA_FXAA ? "FXAA" : "Off";
-#ifndef __APPLE__  // (temporal upscaling: Windows, and FSR 2 on Linux)
+#ifndef __APPLE__  // (temporal upscaling: Windows, and FSR 2 / 3.1 on Linux)
         char name[48];
         if (vk_temporal_enabled()) {
             static const char *const modes[DLSS_MODE_COUNT] = {"", "Native AA", "Quality", "Balanced", "Performance"};
             int backend = g_settings.temporal_backend, mode = *settings_temporal_mode();
             const char *tech = "DLSS";
             if (backend == TEMPORAL_XESS) tech = "XeSS";
-#ifdef _WIN32
             else if (backend == TEMPORAL_FSR4) tech = vk_fsr4_available() ? "FSR 4" : "FSR 3.1";
-#endif
             else if (backend == TEMPORAL_FSR3) tech = "FSR 3.1";
             else if (backend == TEMPORAL_FSR2) tech = "FSR 2";
             if (mode < 0 || mode >= DLSS_MODE_COUNT) mode = 0;
@@ -4204,8 +4452,9 @@ static void native_page(float scale) {
             if (st == 2 && (east || south)) return east ? "B" : "A";
             return b == g_bind_pad[BIND_A] ? "A" : "B";  // (the game's own names)
         };
+        int yes = g_bind_pad[g_settings.menu_swap_ab ? BIND_B : BIND_A], no = g_bind_pad[g_settings.menu_swap_ab ? BIND_A : BIND_B];
         auto hints = [&](ImDrawList *to, ImVec2 &at) {
-            if (pad) key_cap(to, at, name(g_bind_pad[BIND_A]), act, scale), key_cap(to, at, name(g_bind_pad[BIND_B]), "Back", scale);
+            if (pad) key_cap(to, at, name(yes), act, scale), key_cap(to, at, name(no), "Back", scale);
             else if (g_theme->game) {  // (the game's own keyboard and mouse prompts, as its menus show them: #130)
                 key_cap(to, at, "MouseMove", "Select", scale);
                 if (cat >= 0) key_cap(to, at, "Left / Right", "Change", scale);
@@ -4279,7 +4528,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)tw, (float)th);
     io.DisplayFramebufferScale = ImVec2(1, 1);
-    io.MouseDrawCursor = open && !setup && g_draw_mouse_cursor.load();
+    bool own_pointer = open && !setup && g_draw_mouse_cursor.load();
+    io.MouseDrawCursor = own_pointer && !g_settings.game_cursor;
     static double last;
     double now = SDL_GetTicksNS() / 1e9;
     io.DeltaTime = last > 0 && now > last ? (float)(now - last) : 1.0f / 60;
@@ -4326,7 +4576,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         setup_draw(scale, g_menu_font, g_menu_font_big);
         osk_draw(g_menu_font_big, scale);  // controller on-screen keyboard works on Start Screen and --configure too
         open = false;
-    } else if (menu_stats_visible() && (!open || !g_settings.performance_overlay)) {
+    } else if (stats_on() && (!open || !g_settings.performance_overlay)) {
         bool advanced = g_settings.performance_overlay;
         float margin = 16 * scale;
         // the overlay's corner, size and background are the player's choice; the plain FPS counter stays top right
@@ -4514,6 +4764,12 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::PopStyleVar();
         osk_draw(g_font_big, scale);  // (a text field activated with the controller)
     }
+    if (message_up()) {
+        pthread_mutex_lock(&g_message_lock);
+        if (g_message[0]) ui_toast_push(g_message);
+        g_message[0] = 0;
+        pthread_mutex_unlock(&g_message_lock);
+    }
     ui_toast_draw(scale);
 
     if (kbd) keyboard_draw(io, scale);
@@ -4546,6 +4802,8 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
             }
         }
     }
+    if (own_pointer && g_settings.game_cursor && ImGui::IsMousePosValid())
+        game_cursor_draw(ImGui::GetForegroundDrawList(), io.MousePos, game_cursor_height((float)th), io.MouseDown[0] || io.MouseDown[1]);
     ImGui::Render();
     g_text_busy = open && ui_text_busy();
 #ifdef __APPLE__

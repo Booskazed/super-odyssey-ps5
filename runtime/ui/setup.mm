@@ -34,6 +34,7 @@
 #include "i18n.h"
 #include "backdrop.h"
 extern bool ui_text_busy(void);
+extern "C" void input_direct_prepare(void);  // runtime/hle/input.c: before SDL's gamepads start
 extern "C" void menu_sync_configure_window(void *win);
 
 #ifdef __APPLE__
@@ -51,6 +52,7 @@ extern "C" {
 #include "../diagnostics.h"
 #include "../gamebuild.h"
 #include "../gamelib.h"
+#include "../nup.h"
 #include "../nxpkg.h"
 #include "../paths.h"
 #include "../platform.h"
@@ -128,7 +130,7 @@ static void find_game(const std::string &dir, int depth, std::string &exefs, std
         std::string n = e->d_name;
         if (n[0] == '.') continue;
         std::string ext = ext_of(n);
-        if (package.empty() && (ext == ".xci" || ext == ".nsp" || ext == ".nsz" || ext == ".xcz")) package = dir + "/" + n;
+        if (package.empty() && (ext == ".xci" || ext == ".nsp" || ext == ".nsz" || ext == ".xcz" || ext == ".nup")) package = dir + "/" + n;
         if (n != "StageData" && n != "ObjectData" && is_dir(dir + "/" + n)) sub.push_back(dir + "/" + n);
     }
     closedir(d);
@@ -195,6 +197,7 @@ static bool game_is_package(const std::string &g) {
     std::string e = ext_of(g);
     return e == ".nsp" || e == ".xci" || e == ".nsz" || e == ".xcz";
 }
+static bool game_is_nup(const std::string &g) { return ext_of(g) == ".nup"; }  // (extracted files in one: no keys, #324)
 
 static void choose_game(const std::string &p) {
     pthread_mutex_lock(&g_lock);
@@ -362,6 +365,64 @@ static bool files_from_package(const std::string &root, const std::string &pkg, 
     return true;
 }
 
+// The game files from a .nup (runtime/nup.c): the extracted game in one file, with the update in it if it has one.
+static bool files_from_nup(const std::string &root, const std::string &path) {
+    set_step("Opening your game file...");
+    char why[512] = "";
+    Nup *n = nup_open(path.c_str(), why, sizeof why);
+    if (!n) { fail("That game file can't be used", why); return false; }
+    bool upd = nup_has_update(n);
+    uint64_t bytes = nup_romfs_size(n);
+    double need = (double)bytes / 1e9 + 6, have = free_gb(rt_data_root());
+    if (bytes < 4500000000ull) {
+        nup_close(n);
+        fail("Game files incomplete", "The game data in that file is smaller than the base game's: this is probably an "
+                                      "update alone. Choose one with the base game in it.");
+        return false;
+    }
+    if (have >= 0 && have < need) {
+        nup_close(n);
+        char h[300];
+        snprintf(h, sizeof h, "Installing needs about %.0f GB free on this drive. Free some space or choose another "
+                              "install folder.", ceil(need));
+        fail("Not enough free space", h);
+        return false;
+    }
+    // (the code modules first, beside the files that are there: those are only replaced by a game that runs here)
+    std::string tmp = root + ".new";
+    rt_remove_game_files(tmp.c_str());
+    mkdir(tmp.c_str(), 0755);
+    set_step("Reading the game code...");
+    bool ok = nup_extract_exefs(n, (tmp + "/exefs").c_str(), why, sizeof why);
+    bool known = ok && loader_peek_game((tmp + "/exefs/main").c_str()) == GAME_ODYSSEY;
+    rt_remove_game_files(tmp.c_str());
+    if (ok && !known) {
+        nup_close(n);
+        fail("Wrong version of the game", upd ? "The update in that file isn't version 1.4.1 of Super Mario Odyssey."
+                                              : "Super Odyssey PC Recomp runs version 1.0.0 of Super Mario Odyssey, or 1.4.1.");
+        return false;
+    }
+    if (ok) {
+        rt_remove_game_files(root.c_str());
+        mkdir(root.c_str(), 0755);
+        ok = nup_extract_exefs(n, (root + "/exefs").c_str(), why, sizeof why);
+    }
+    if (ok) {
+        set_step(upd ? "Writing the game data with the update (checking every file)..." : "Writing the game data (checking every file)...");
+        ok = nup_extract_romfs(n, (root + "/romfs.bin").c_str(), data_progress, why, sizeof why);
+    }
+    nup_close(n);
+    if (!ok) { fail("Reading the game file failed", why); return false; }
+    set_step("Copying the videos...");
+    mkdir((root + "/romfs").c_str(), 0755);
+    if (!romfs_image_extract_dir((root + "/romfs.bin").c_str(), "MovieData", (root + "/romfs/MovieData").c_str(), why, sizeof why)) {
+        fail("Setup didn't finish", why);
+        return false;
+    }
+    g_frac = 0.25f;
+    return true;
+}
+
 // ------------------------------------------------------------------ the Action Guide alone (#157, the menu's System tab)
 static std::atomic<int> g_man_state;  // setup_manual_status's
 static char g_man_why[400];
@@ -431,9 +492,9 @@ static bool files_from_folder(const std::string &root, const std::string &src) {
     find_game(src, 0, exefs, romfs, package);
     LOG("[setup] exefs: %s, romfs: %s\n", exefs.empty() ? "(none)" : exefs.c_str(), romfs.empty() ? "(none)" : romfs.c_str());
     if (exefs.empty() || romfs.empty()) {
-        if (!package.empty()) fail("That folder holds a game file", "Choose the NSP, XCI, NSZ, or XCZ file itself (Game file), with your prod.keys.");
+        if (!package.empty()) fail("That folder holds a game file", "Choose the file itself (Game file). An NSP, XCI, NSZ or XCZ also needs your prod.keys.");
         else if (g_scan_errno == EPERM || g_scan_errno == EACCES) fail("No access to that folder", "Copy the game files to a folder you own and choose that.");
-        else fail("No game files found there", "Choose your NSP / XCI / NSZ / XCZ file, or the folder with the extracted game (exefs and romfs).");
+        else fail("No game files found there", "Choose your NSP / XCI / NSZ / XCZ / NUP file, or the folder with the extracted game (exefs and romfs).");
         return false;
     }
     if (loader_peek_game((exefs + "/main").c_str()) != GAME_ODYSSEY) {
@@ -499,6 +560,7 @@ static void *work(void *) {
     }
     if (!g_code_only) {
         bool ok = game_is_package(g_job_game) ? files_from_package(root, g_job_game, g_job_keys, g_job_update)
+                  : game_is_nup(g_job_game) ? files_from_nup(root, g_job_game)
                                               : files_from_folder(root, g_job_game);
         if (!ok) return NULL;
     }
@@ -634,9 +696,11 @@ static void restart_after_prep(void) {
         if (SDL_Window *w = ui_window()) SDL_HideWindow(w);
 #ifdef _WIN32
         _putenv_s("ODYSSEY_NO_CONFIG", "1");
+    _putenv_s("ODYSSEY_PAGE_SHOWN", "1");
         _putenv_s("ODYSSEY_CONFIG", ""), _putenv_s("ODYSSEY_PREP_PAGE_TEST", "");  // (tests' switches: the page again)
 #else
         setenv("ODYSSEY_NO_CONFIG", "1", 1);
+    setenv("ODYSSEY_PAGE_SHOWN", "1", 1);
         unsetenv("ODYSSEY_CONFIG"), unsetenv("ODYSSEY_PREP_PAGE_TEST");
 #endif
         plat_exec(NULL);
@@ -727,7 +791,7 @@ static void row(const char *label, const std::string &value, const char *empty, 
     // right, their right edge on the column's, centred on the left column's height. A thin line between rows.
     float pad = 2 * 16 * scale, gap = ImGui::GetStyle().ItemSpacing.x, colgap = 24 * scale;
     float btnw = which == ROW_GAME && setup_docs_view() ? ImGui::CalcTextSize("Folder").x + pad
-               : which == ROW_GAME ? ImGui::CalcTextSize("NSP / XCI file").x + ImGui::CalcTextSize("Folder").x + 2 * pad + gap
+               : which == ROW_GAME ? ImGui::CalcTextSize(tr("Game file")).x + ImGui::CalcTextSize("Folder").x + 2 * pad + gap
                                    : ImGui::CalcTextSize(which == ROW_KEYS || which == ROW_UPDATE ? "Choose..." : "Change...").x + pad;
     float btnh = ImGui::GetFontSize() + 2 * 7 * scale;
     float leftw = colw - btnw - colgap;
@@ -752,7 +816,7 @@ static void row(const char *label, const std::string &value, const char *empty, 
         ImGui::PushID(which);
         if (which == ROW_GAME) {
             if (!setup_docs_view()) {
-                if (small_button("NSP / XCI file", scale)) g_want_dialog = DLG_GAME_FILE;
+                if (small_button("Game file", scale)) g_want_dialog = DLG_GAME_FILE;
                 ImGui::SameLine();
             }
             if (small_button("Folder", scale)) g_want_dialog = DLG_GAME_FOLDER;
@@ -790,6 +854,7 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool, void (*pr
 #ifndef __APPLE__
 extern "C" bool vk_prepare_due(void);
 extern "C" bool vk_prepare_variants_only(void);  // (device.c: only the settings' shader variants are due)
+extern "C" void vk_driver_cache_here(void);
 extern "C" void vk_prepare_skip_this_start(void);
 enum { PREP_NONE, PREP_ASK, PREP_RUN, PREP_DONE };
 static std::atomic<int> g_prep{PREP_NONE}, g_prep_phase{0}, g_prep_done{0}, g_prep_total{0}, g_prep_code{0};
@@ -1313,18 +1378,24 @@ bool config_run(void) {
     // --play (RecompLauncher starts the game so, and Steam launch options): no settings - but a full shader preparation
     // that is due runs here, on the page's progress card, then the game starts. It had a small window of its own
     // (vk_prepare_before_start), stuck at "0 / 0" while the shaders were read, which players took for an old version.
-    bool play_prep = false;
+    // "Before the game: Settings page" (play_shows_page, a launcher setting: #311): --play stops at the page all the same -
+    // once, not again when leaving it starts the program anew (ODYSSEY_PAGE_SHOWN).
+    bool play_prep = false, play_page = false;
 #ifndef __APPLE__
     if (getenv("ODYSSEY_PLAY")) {
         bool test = false;
         for (size_t i = 1; i < sizeof skip_vars / sizeof *skip_vars; i++) test |= getenv(skip_vars[i]) && *getenv(skip_vars[i]);
-        if (!test) { settings_load(); play_prep = vk_prepare_due(); }
+        if (!test) {
+            settings_load();
+            play_page = g_settings.play_shows_page && !getenv("ODYSSEY_PAGE_SHOWN");
+            play_prep = !play_page && vk_prepare_due();
+        }
         if (play_prep) LOG("[config] --play with a shader preparation due: it runs on the page, then the game\n");
     }
 #endif
     for (const char *v : skip_vars)
         if (const char *e = getenv(v); e && *e && !(v == skip_vars[0] && !strcmp(e, "0")) && !getenv("ODYSSEY_PREP_PAGE_TEST") &&
-                                       !(v == skip_vars[0] && play_prep)) {
+                                       !(v == skip_vars[0] && (play_prep || play_page))) {
             LOG("[config] page skipped: %s is set%s\n", v, v == skip_vars[0] ? " (or --play)" : "");
             return true;
         }
@@ -1355,7 +1426,7 @@ bool config_run(void) {
     // (an install set up from a game folder without MovieData, before setup asked for it - #124)
     g_videos_missing = setup_ready("extracted") && !is_dir("extracted/romfs/MovieData");
     if (g_videos_missing) LOG("[config] this install has no game videos (extracted/romfs/MovieData): they show black\n");
-    if (force ? atoi(force) == 0 : !g_settings.config_at_start && !prep_due && !g_crash_notice) {
+    if (force ? atoi(force) == 0 : !g_settings.config_at_start && !play_page && !prep_due && !g_crash_notice) {
         LOG("[config] page not shown (%s)\n", force ? "ODYSSEY_CONFIG=0" : "turned off, nothing to ask");
         return true;
     }
@@ -1364,9 +1435,9 @@ bool config_run(void) {
     // (only the settings' shader variants due - a few seconds, device.c VARIANTS_MARK: no question, made right away;
     // then the game, or back to this page when it is shown at every start)
     bool variants_only = prep_due && vk_prepare_variants_only();
-    if (prep_due && !g_settings.config_at_start && !variants_only) g_prep = PREP_ASK;  // (straight to the question)
+    if (prep_due && !g_settings.config_at_start && !play_page && !variants_only) g_prep = PREP_ASK;  // (straight to the question)
     if (play_prep) { g_prep_stay = false; prep_start(); }  // (--play: no question, compiled, then the game)
-    else if (variants_only) { g_prep_stay = g_settings.config_at_start; prep_start(); }
+    else if (variants_only) { g_prep_stay = g_settings.config_at_start || play_page; prep_start(); }
 #ifndef __APPLE__
     g_prep_due_home = prep_due;
 #endif
@@ -1383,6 +1454,7 @@ bool config_run(void) {
     int result = 0;
     {   // controllers: SDL sends their buttons only for opened ones - the game's input (input.c) opens them later, so the
         // page answered only mouse and keyboard (owner 2026-11-16). input.c finds them open and takes them over.
+        input_direct_prepare();
         SDL_InitSubSystem(SDL_INIT_GAMEPAD);
         switch2_start();  // (Switch 2 controllers over Bluetooth: runtime/switch2.h)
         int n = 0;
@@ -1621,7 +1693,7 @@ void setup_draw(float scale, void *font_v, void *font_big_v) {
             ImGui::SetWindowFontScale(1);
             ImGui::PopStyleColor();
         } else {
-        row("1. Your game: Super Mario Odyssey", game, "An NSP, XCI, NSZ, or XCZ dumped from your console, or the extracted folder",
+        row("1. Your game: Super Mario Odyssey", game, "An NSP, XCI, NSZ, XCZ or NUP of your own copy, or the extracted folder",
             textw, scale, ROW_GAME, notice, notice_row);
         if (update_supported())
             row("2. Update 1.4.1 (optional)", update, pkg ? "The 1.4.1 update dumped from your console, as an NSP or NSZ"
@@ -1709,9 +1781,9 @@ bool setup_run(const char *root) {
         switch (busy ? (int)DLG_NONE : g_want_dialog.exchange(DLG_NONE)) {
         case DLG_GAME_FILE: {
 #ifdef __APPLE__
-            static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI)", "nsp;xci"}};
+            static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI, NUP)", "nsp;xci;nup"}};
 #else
-            static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI, NSZ, XCZ)", "nsp;xci;nsz;xcz"}};
+            static const SDL_DialogFileFilter f[] = {{"Switch game file (NSP, XCI, NSZ, XCZ, NUP)", "nsp;xci;nsz;xcz;nup"}};
 #endif
             SDL_ShowOpenFileDialog(picked_game, NULL, w, f, 1, NULL, false);
             break;
@@ -1742,8 +1814,12 @@ bool setup_run(const char *root) {
             bool ok = true;
             if (!dest.empty() && norm(dest) != norm(g_here)) {
                 ok = rt_set_data_root(dest.c_str());
-                if (ok) g_here = rt_data_root(), g_dest.clear();
-                else g_notice = "That folder can't be used (Program Files needs admin rights). Choose a folder you own, "
+                if (ok) {
+                    g_here = rt_data_root(), g_dest.clear();
+#ifndef __APPLE__
+                    vk_driver_cache_here();  // (device.c: it goes along)
+#endif
+                } else g_notice = "That folder can't be used (Program Files needs admin rights). Choose a folder you own, "
                                 "e.g. in Documents or on another drive.", g_notice_row = ROW_DEST;
             }
             pthread_mutex_unlock(&g_lock);
@@ -1832,6 +1908,7 @@ extern "C" void configure_run(void) {
     menu_setup_mode(true);
     if (getenv("ODYSSEY_MENU_TAB")) g_tab_request_ext = atoi(getenv("ODYSSEY_MENU_TAB"));
     {   // controllers, as config_run
+        input_direct_prepare();
         SDL_InitSubSystem(SDL_INIT_GAMEPAD);
         int n = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&n);

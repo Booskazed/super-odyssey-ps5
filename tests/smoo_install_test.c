@@ -413,11 +413,11 @@ static int scan_download_only(void) {
     check(mods_download_info(&dl) && dl.managed && dl.on && dl.code_state == MOD_CODE_ACTIVE,
           "the downloaded copy is a switched-on code mod of its own (state %d)", dl.code_state);
     check(mods_codemod_scan(&st), "mods_codemod_scan: the downloaded copy runs");
-    check(st.downloaded && st.mod && !strcmp(st.mod->name, "SMOO-Plus SR-1.0.0 (recomp fork)"),
+    check(st.downloaded && st.mod && !strcmp(st.mod->name, CODEMOD_SMOO_NAME),
           "its code is the release's known one (%s), not a mod in mods/", st.mod ? st.mod->name : "(none)");
-    check(strstr(st.path, "/online/SMOO-Plus-SR-recomp/exefs/subsdk4") != NULL, "from its own folder: %s", st.path);
+    check(strstr(st.path, "/online/" CODEMOD_SMOO_FOLDER "/exefs/subsdk4") != NULL, "from its own folder: %s", st.path);
     int n = mods_files(&v);
-    check(n == 7, "its romfs/ files apply: %d (LayoutData/*.szs and the font)", n);
+    check(n == 16, "its romfs/ files apply: %d", n);
     mods_files_free(v, n);
     codemod_scan();
     check(codemod_state()->mod && codemod_state()->downloaded,
@@ -467,7 +467,34 @@ static int scan_own_off(void) {
     check(mods_codemod_scan(&st) && st.downloaded && strstr(st.path, "/online/"),
           "the downloaded copy runs instead: %s", st.path);
     int n = mods_files(&v);
-    check(n == 7, "and its files apply (%d)", n);
+    check(n == 16, "and its files apply (%d)", n);
+    mods_files_free(v, n);
+    return g_fail ? 1 : 0;
+}
+
+// A code mod that can't run now (Online multiplayer off): its romfs/ belongs to its code and isn't used either
+// Game 1.4.1 with a copy for 1.0.0 still switched on in mods/: that one is left out whole, and the download runs
+static int scan_old_beside(void) {
+    CodeModState st;
+    ModFile *v = NULL;
+    const ModInfo *m = mods_count() == 1 ? mods_get(0) : NULL;
+    check(m && m->on && m->romfs && m->code_state == MOD_CODE_NEEDS_GAME, "a copy for 1.0.0 in mods/, on, with 1.4.1's game files");
+    check(mods_codemod_scan(&st) && st.downloaded && st.mod && !strcmp(st.mod->name, CODEMOD_SMOO141_NAME),
+          "the downloaded copy for 1.4.1 runs (%s)", st.mod ? st.mod->name : "none");
+    int n = mods_files(&v), mine = 0;
+    for (int i = 0; i < n; i++) mine += strstr(v[i].host, "mods/Old/") != NULL;
+    check(n == 16 && !mine && m && !m->applied, "with its own files only (%d, %d of the refused mod's)", n, mine);
+    mods_files_free(v, n);
+    return g_fail ? 1 : 0;
+}
+static int scan_own_refused(void) {
+    CodeModState st;
+    ModFile *v = NULL;
+    const ModInfo *m = mods_count() == 1 ? mods_get(0) : NULL;
+    check(m && m->on && m->romfs && m->code_state == MOD_CODE_NEEDS_ONLINE, "a whole copy in mods/, on, and Online off");
+    check(!mods_codemod_scan(&st) && !st.mod, "its code doesn't run");
+    int n = mods_files(&v);
+    check(n == 0 && m && !m->applied, "and none of its files apply (%d)", n);
     mods_files_free(v, n);
     return g_fail ? 1 : 0;
 }
@@ -479,6 +506,7 @@ static int run_scan_case(const char *name) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"download_only", scan_download_only}, {"switch_off", scan_switch_off},
         {"own_wins", scan_own_wins},           {"own_off", scan_own_off},
+        {"own_refused", scan_own_refused}, {"old_beside", scan_old_beside},
     };
     const char *root = getenv("SMOO_TEST_ROOT"), *online = getenv("SMOO_TEST_ONLINE"), *off = getenv("SMOO_TEST_MOD_OFF");
     int (*fn)(void) = NULL;
@@ -570,6 +598,12 @@ int main(void) {
     // ---- 2. the release's zip, installed from a local file: the pinned checks pass and it is published whole
     {
         SmooInstallStatus st;
+        // (an earlier release's copy, and something the app didn't put there)
+        char older[1400], other[1400];
+        snprintf(older, sizeof older, "%s/SMOO-Plus-older/exefs", online);
+        snprintf(other, sizeof other, "%s/other", online);
+        mkdir_p(older);
+        mkdir_p(other);
         check(smoo_install_local(g_root, release), "smoo_install_local: the release's zip, as a file");
         wait_install();
         smoo_install_status(&st);
@@ -580,12 +614,15 @@ int main(void) {
         sha_hex(sub, hex);
         check(!strcmp(hex, CODEMOD_SMOO_SUBSDK4_SHA256), "its subsdk4 is the release's (%s...)", hex);
         snprintf(file, sizeof file, "%s/romfs/LayoutData", dir);
-        check(count_entries(file, NULL) == 6, "its romfs/LayoutData is there, whole (%d .szs files)",
+        check(count_entries(file, NULL) == 12, "its romfs/LayoutData is there, whole (%d .szs files)",
               count_entries(file, NULL));
         check(count_entries(online, ".smoo-install-") == 0, "no temporary folder is left next to it");
+        check(count_entries(online, "SMOO-Plus") == 1 && count_entries(online, "other") == 1,
+              "the earlier release's copy is gone, and nothing else is");
+        rmdir(other);
         char why[256];
-        check(smoo_install_check_dir(dir, why, sizeof why), "smoo_install_check_dir: the published copy is the release's");
-        check(smoo_install_check_zip(release, why, sizeof why), "smoo_install_check_zip: the zip's size and SHA-256 match");
+        check(smoo_install_check_dir(codemod_smoo_pin(g_root), dir, why, sizeof why), "smoo_install_check_dir: the published copy is the release's");
+        check(smoo_install_check_zip(codemod_smoo_pin(g_root), release, why, sizeof why), "smoo_install_check_zip: the zip's size and SHA-256 match");
         check(!smoo_install_auto(g_root), "smoo_install_auto: nothing to do, the copy is installed");
     }
 
@@ -595,7 +632,7 @@ int main(void) {
         snprintf(bad, sizeof bad, "%s/bad.zip", g_out);
         check(copy_file(release, bad), "a copy of the zip, to damage");
         check(flip_byte(bad, 1000), "one byte of it changed");
-        check(!smoo_install_check_zip(bad, why, sizeof why) && why[0], "smoo_install_check_zip refuses it: %s", why);
+        check(!smoo_install_check_zip(codemod_smoo_pin(g_root), bad, why, sizeof why) && why[0], "smoo_install_check_zip refuses it: %s", why);
         SmooInstallStatus st;
         check(smoo_install_local(g_root, bad), "smoo_install_local with the damaged zip");
         wait_install();
@@ -611,7 +648,7 @@ int main(void) {
         char short_zip[700], why[256] = "";
         snprintf(short_zip, sizeof short_zip, "%s/short.zip", g_out);
         check(copy_prefix(release, short_zip, (size_t)CODEMOD_SMOO_ZIP_SIZE - 100), "a cut-short copy of the zip");
-        check(!smoo_install_check_zip(short_zip, why, sizeof why) && strstr(why, "size"),
+        check(!smoo_install_check_zip(codemod_smoo_pin(g_root), short_zip, why, sizeof why) && strstr(why, "size"),
               "smoo_install_check_zip refuses it by size: %s", why);
         remove(short_zip);
     }
@@ -631,17 +668,17 @@ int main(void) {
         snprintf(cfile, sizeof cfile, "%s/romfs/LayoutData/OptionModCheck.szs", copy);
         check(copy_file(from, cfile), "with its romfs/, as the zip unpacks it");
         char why[256] = "";
-        check(smoo_install_check_dir(copy, why, sizeof why), "the copy as unpacked is the release's");
+        check(smoo_install_check_dir(codemod_smoo_pin(g_root), copy, why, sizeof why), "the copy as unpacked is the release's");
         check(flip_byte(csub, 4096), "one byte of its subsdk4 changed");
         why[0] = 0;
-        check(!smoo_install_check_dir(copy, why, sizeof why) && strstr(why, "subsdk4"),
+        check(!smoo_install_check_dir(codemod_smoo_pin(g_root), copy, why, sizeof why) && strstr(why, "subsdk4"),
               "a changed subsdk4 is refused: %s", why);
         // (its code back as it was, and its romfs/ gone: the other half of the check)
         check(copy_file(sub, csub), "its subsdk4 back as unpacked");
         snprintf(cromfs, sizeof cromfs, "%s/romfs", copy);
         rm_rf(cromfs);
         why[0] = 0;
-        check(!smoo_install_check_dir(copy, why, sizeof why) && strstr(why, "romfs"), "no romfs/ is refused: %s", why);
+        check(!smoo_install_check_dir(codemod_smoo_pin(g_root), copy, why, sizeof why) && strstr(why, "romfs"), "no romfs/ is refused: %s", why);
         rm_rf(copy);
     }
 
@@ -662,6 +699,30 @@ int main(void) {
         remove(bad);
     }
 
+    // ---- 6b. game files of version 1.4.1: the build for that version, and never the 1.0.0 one
+    {
+        static const uint8_t id[8] = {0xb4, 0x24, 0xbe, 0x15, 0x0a, 0x8e, 0x7d, 0x78};
+        char root[700], path[800];
+        uint8_t nso[0x48] = "NSO0";
+        memcpy(nso + 0x40, id, 8);
+        snprintf(root, sizeof root, "%s/game141", g_out);
+        snprintf(path, sizeof path, "%s/extracted/exefs", root);
+        mkdir_p(path);
+        snprintf(path, sizeof path, "%s/extracted/exefs/main", root);
+        FILE *f = fopen(path, "wb");
+        check(f && fwrite(nso, 1, sizeof nso, f) == sizeof nso, "a main with 1.4.1's build id");
+        if (f) fclose(f);
+        const CodeModPin *pin = codemod_smoo_pin(root);
+        check(pin->game_buildid == CODEMOD_GAME_141_MAIN_BUILDID && strcmp(pin->folder, CODEMOD_SMOO_FOLDER),
+              "1.4.1's game files get %s", pin->folder);
+        check(codemod_smoo_pin(g_out)->game_buildid == CODEMOD_GAME_100_MAIN_BUILDID, "no game files: 1.0.0's");
+        SmooInstallStatus st;
+        check(smoo_install_local(root, release), "smoo_install_local with 1.0.0's zip, for 1.4.1's game files");
+        wait_install();
+        smoo_install_status(&st);
+        check(st.state == SMOO_INSTALL_FAILED && !smoo_install_installed(root), "it is refused: %s", st.error);
+    }
+
     // ---- 7. installed again, for the scan's cases
     {
         SmooInstallStatus st;
@@ -669,6 +730,36 @@ int main(void) {
         wait_install();
         smoo_install_status(&st);
         check(st.state == SMOO_INSTALL_READY && smoo_install_installed(g_root), "installed (state %d)", st.state);
+    }
+
+    // ---- 7b. 1.4.1's zip (SMOO_ZIP141), for the 1.4.1 game files of 6b, and a copy for 1.0.0 beside it
+    const char *zip141 = getenv("SMOO_TEST_ZIP141");
+    if (!zip141 || !*zip141) printf("  skip 1.4.1's zip: no SMOO_ZIP141\n");
+    else {
+        SmooInstallStatus st;
+        char root[700], keep[400], why[256], p[900];
+        snprintf(root, sizeof root, "%s/game141", g_out);
+        check(smoo_install_local(root, zip141), "smoo_install_local with 1.4.1's zip");
+        wait_install();
+        smoo_install_status(&st);
+        check(st.state == SMOO_INSTALL_READY && smoo_install_installed(root), "installed (state %d%s%s)", st.state,
+              st.error[0] ? ", " : "", st.error);
+        check(!smoo_install_check_zip(codemod_smoo_pin(g_root), zip141, why, sizeof why), "for 1.0.0 it is refused: %s", why);
+        snprintf(p, sizeof p, "%s/mods/Old/exefs", root);
+        mkdir_p(p);
+        snprintf(p, sizeof p, "%s/mods/Old/exefs/subsdk4", root);
+        check(copy_file(sub, p), "a copy for 1.0.0 in its mods/");
+        snprintf(p, sizeof p, "%s/mods/Old/romfs/LayoutData", root);
+        mkdir_p(p);
+        snprintf(p, sizeof p, "%s/mods/Old/romfs/LayoutData/SpeedrunIcon.szs", root);
+        check(copy_file(sub, p), "with a romfs/ file (any bytes)");
+        g_online = true;
+        snprintf(keep, sizeof keep, "%s", g_root);
+        snprintf(g_root, sizeof g_root, "%s", root);
+        check(chdir(root) == 0, "chdir %s (mods/ is looked for there)", root);
+        check(child_scan(scan_old_beside, "old_beside") == 0, "an old copy beside 1.4.1's download (in a child)");
+        snprintf(g_root, sizeof g_root, "%s", keep);
+        check(chdir(g_root) == 0, "and back");
     }
 
     // ---- 8. what the game's scan makes of it: with the switch on, with it off, and a copy in mods/ (each in a child:
@@ -689,6 +780,13 @@ int main(void) {
         settings_set_mod_off("MySmoo/exefs", true);
         check(child_scan(scan_own_off, "own_off") == 0, "switched off, the downloaded copy runs (in a child)");
         settings_set_mod_off("MySmoo/exefs", false);
+        snprintf(mine, sizeof mine, "%s/mods/MySmoo/romfs/LayoutData", g_root);
+        mkdir_p(mine);
+        snprintf(mine, sizeof mine, "%s/mods/MySmoo/romfs/LayoutData/SpeedrunIcon.szs", g_root);
+        check(copy_file(sub, mine), "and with a romfs/ file (any bytes)");
+        g_online = false;
+        check(child_scan(scan_own_refused, "own_refused") == 0, "a code mod that can't run changes nothing (in a child)");
+        g_online = true;
     }
 
     // ---- 9. the unpacking with a bsdtar named by hand (ODYSSEY_BSDTAR, runtime/smoo_install.c's extractors), and the
