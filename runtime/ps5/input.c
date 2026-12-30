@@ -202,8 +202,12 @@ static void push_device(uint32_t type) {
     push(&e);
 }
 
-// Rate-limited lines: at most LOG_PER_SECOND a second, then how many were left out
+// The lines of every button, stick and rumble change (ODYSSEY_LOG_INPUT=1; most of a session's log otherwise), rate
+// limited: at most LOG_PER_SECOND a second, then how many were left out
 static bool log_allowed(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("ODYSSEY_LOG_INPUT") != NULL;
+    if (!on) return false;
     static uint64_t window_ns;
     static int lines, dropped;
     uint64_t now = plat_now_ns();

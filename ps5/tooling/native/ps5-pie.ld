@@ -20,10 +20,12 @@ PHDRS {
 
 SECTIONS {
     .text 0 : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        PROVIDE_HIDDEN(__title_start = .);  /* (runtime/platform/ps5.c print_frames: addresses in a crash report) */
         QUAD(0xcccccccccccccccc)
         QUAD(0xcccccccccccccccc)
         *(.text .text.*)
         *(.plt .plt.*)
+        PROVIDE_HIDDEN(__title_text_end = .);
     } : text
 
     .eh_frame_hdr : ALIGN(CONSTANT(MAXPAGESIZE)) {

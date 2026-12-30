@@ -58,9 +58,8 @@ mkdir -p "$out/obj" build/ps5/inc
 LC_ALL=C tr -d '\r' < third_party/smaa/SMAA.hlsl | LC_ALL=C tr '\200-\377' '?' |
     sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/\\n"/' > build/ps5/inc/smaa_hlsl.inc
 # The shader preparation's id, as the Makefile computes it (PREP_ID: the caches survive a rebuild of anything else)
-# shortcut: pinned to v0.3.0's own (shaders.c changed only in how it indexes the pack, not in what it makes), so a
-# console that played v0.3.0 keeps its cache; compute it again when the translator or the pack's contents change
-prep_id=a5726a3596b5
+prep_id=$(cat runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h runtime/nvn/vulkan/shaders.c \
+    runtime/nvn/vulkan/known_programs.txt | tr -d '\015' | sha256sum | cut -c1-12)
 cflags="-O2 -g1 -Wall -Wno-unused-function -fno-strict-aliasing -fno-omit-frame-pointer -ffunction-sections \
 -fdata-sections -fexceptions -Iruntime -Iruntime/nvn -Iruntime/ps5/include -Ithird_party -I$deps/radv/include \
 -I$deps/shaderc/include -I$deps/zstd/include -I$ffmpeg/include -Ithird_party/vma -Ithird_party/smaa/Textures -Ibuild/ps5/inc -Iruntime/ui -Ithird_party/imgui -Ithird_party/imgui/backends \
@@ -73,6 +72,7 @@ python3 ps5/tools/gen-vk-globals.py "$deps/radv/include/vulkan/vulkan_core.h" bu
 # Vulkan backend (runtime/nvn/vulkan/imgui_glue.cpp on the renderer's device)
 sources=$(ls build/ps5/inc/vk_globals.c runtime/ui/game_page.mm runtime/ui/i18n.mm runtime/ui/menu.mm \
     runtime/ui/option_rows.mm runtime/ui/controls_ui.mm runtime/ui/osk.mm runtime/ui/backdrop.mm runtime/ui/steam_shortcut.mm \
+    runtime/ui/game_cursor.mm \
     third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp \
     third_party/imgui/imgui_widgets.cpp third_party/imgui/backends/imgui_impl_vulkan.cpp runtime/*.c runtime/hle/*.c runtime/services/*.c runtime/nvn/*.c runtime/nvn/maxwell/*.c \
     runtime/nvn/vulkan/*.c runtime/nvn/vulkan/*.cpp $(find third_party/FidelityFX/sdk/src -name '*.cpp') runtime/ps5/*.c runtime/ps5/*.S runtime/platform/ps5.c \
@@ -104,7 +104,8 @@ export PS5_CFLAGS="$cflags"
 export PS5_LINK_INPUTS="--gc-sections -z nostart-stop-gc --wrap=ps5_heap_malloc --wrap=ps5_heap_calloc \
 --wrap=ps5_heap_memalign --wrap=ps5_heap_free \
 --wrap=chdir --wrap=fopen --wrap=open --wrap=stat --wrap=lstat --wrap=mkdir --wrap=rename --wrap=remove --wrap=unlink \
---wrap=rmdir --wrap=realpath --wrap=ps5_getcwd --wrap=ps5_opendir --wrap=ps5_access --whole-archive $out/libodyssey-rt.a --no-whole-archive \
+--wrap=rmdir --wrap=realpath --wrap=ps5_getcwd --wrap=ps5_opendir --wrap=ps5_access --wrap=sceKernelDebugOutText \
+--whole-archive $out/libodyssey-rt.a --no-whole-archive \
 --start-group $gamecode $console_libs $deps/shaderc/lib/libshaderc_combined.a $deps/zstd/lib/libzstd.a \
 $ffmpeg/lib/libavformat.a $ffmpeg/lib/libavcodec.a $ffmpeg/lib/libswscale.a $ffmpeg/lib/libavutil.a --end-group"
 if [[ $variant == console ]]; then
@@ -121,6 +122,10 @@ cp third_party/imgui/misc/fonts/Roboto-Medium.ttf runtime/nvn/vulkan/known_progr
 # FSR 2's shaders, compiled when it is first used (nvn/vulkan/fsr2.c)
 rm -rf -- "ps5/dist/$title/PPSA90310/fsr2"
 cp -r third_party/fsr2/shaders "ps5/dist/$title/PPSA90310/fsr2"
+# FSR 3.1's, for the HDR picture (nvn/vulkan/fsr31.c)
+rm -rf -- "ps5/dist/$title/PPSA90310/fsr31"
+cp -r third_party/fsr31/shaders "ps5/dist/$title/PPSA90310/fsr31"
+cp third_party/fsr31/LICENSE.txt "ps5/dist/$title/PPSA90310/fsr31/"
 if [[ $variant == console ]]; then
     # What the console compiles the game code against (runtime/platform/gamecode_ps5.c INCLUDE_ROOT), with the
     # licences of the compiler and the disassembler in the title

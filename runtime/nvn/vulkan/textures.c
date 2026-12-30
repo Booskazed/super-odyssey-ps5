@@ -255,7 +255,7 @@ static float tex_factor(const TexBackend *b, const NvnTexture *t, bool y) {
 bool renderer_texture_first_write(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
     uint64_t total_frames = renderer_present_count();
-    if (!b || !b->presented || (b->sx == b->sy) || b->touched_frame == total_frames + 1) return false;
+    if (!b || !b->presented || (b->fx == b->fy) || b->touched_frame == total_frames + 1) return false;
     b->touched_frame = total_frames + 1;
     return true;
 }
@@ -451,13 +451,21 @@ static bool is_snorm_vkfmt(VkFormat vf) {
 
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
-    b->sx = b->scalable ? tex_factor(b, t, false) : 1;
-    b->sy = b->scalable ? tex_factor(b, t, true) : 1;
+    b->fx = b->sx = b->scalable ? tex_factor(b, t, false) : 1;
+    b->fy = b->sy = b->scalable ? tex_factor(b, t, true) : 1;
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
     if (b->scalable) {
         tw = (uint32_t)lroundf(tw * b->sx); th = (uint32_t)lroundf(th * b->sy);
         if (tw < 1) tw = 1;
         if (th < 1) th = 1;
+        // From here on the scale the image really has, so a pass over the whole texture covers exactly the whole image.
+        // With the factor itself a 720x405 target at 0.8531 was a 614x346 image drawn with a 614.25x345.52 viewport: the
+        // game's ambient shading, which blends in its last result at the point it was at, moved a little each frame and
+        // took in the edge no pass had drawn - dark ground growing from the picture's bottom whenever the game changed
+        // its resolution (#352: Cap Kingdom, turning the camera, window 1365x768).
+        static int exact = -1;  // (ODYSSEY_EXACT_SCALE=0: the factor, as before)
+        if (exact < 0) { const char *e = getenv("ODYSSEY_EXACT_SCALE"); exact = !e || !*e || atoi(e) != 0; }
+        if (exact && t->width && t->height) b->sx = (float)tw / t->width, b->sy = (float)th / t->height;
     }
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t layers = 1, depth = 1;
@@ -811,7 +819,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
         // output resolution changed, or smooth gradients switched on / off (create_image "Banding"): reallocate
-        if ((b->scalable && (b->sx != tex_factor(b, t, false) || b->sy != tex_factor(b, t, true) ||
+        if ((b->scalable && (b->fx != tex_factor(b, t, false) || b->fy != tex_factor(b, t, true) ||
                              (b->debandable && !b->guest_format == (vk_deband() || vk_hdr_picture())))) ||
             (b->hdr_able && b->hdr_window != vk_hdr_picture())) {
             // The old picture goes into the new image, scaled. Most of these targets are drawn anew every frame, but
@@ -830,6 +838,7 @@ static TexBackend *tex_backend(NvnTexture *t) {
             bool blit = keep && old && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->samples <= 1 && b->depth <= 1 &&
                         format_supports(old_format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
             uint64_t tc0 = !t_prefetch ? SDL_GetTicksNS() : 0;
+            vk_collect_dead();  // (hand completed dead images to the reaper before asking VMA for new memory at a new size)
             destroy_image(b);
             create_image(t, b);
             if (tc0) atomic_fetch_add_explicit(&g_tex_create_ns, SDL_GetTicksNS() - tc0, memory_order_relaxed);
@@ -1072,7 +1081,10 @@ static uint64_t hash_full(const uint8_t *p, uint64_t n) {
 // latest 120 frames later.) 1024 words spread evenly, in two chains: it was 4096 single bytes in one FNV chain -
 // 4096 cache lines touched and 4096 multiplies in a row for every texture over 256 KB, 3.5% of all the CPU time a
 // Steam Deck spent on the game in Cap Kingdom (perf, 2026-11-18). ODYSSEY_TEX_SAMPLE_OLD=1: as before (tests).
-static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
+// A look is at one of four parts of those words, in turn (part 0-3; still spread over all of the texture, every one seen
+// within 32 frames): all of them each time was 4.3% of the render thread in New Donk City (2026-12-23). A texture that
+// changed once is compared whole at every use from then on, as before (`dynamic`).
+static uint64_t fnv_sample(const uint8_t *p, uint64_t n, uint32_t part) {
     static int old = -1;
     if (old < 0) old = getenv("ODYSSEY_TEX_SAMPLE_OLD") != NULL;
     if (old) {
@@ -1094,10 +1106,10 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
     } else {
         // (the stride in 16.16 words, so the 1024 samples reach from the first word to the last)
         uint64_t step = ((words - 1) << 16) / 1023;
-        for (uint64_t k = 0; k < 1024; k += 2) {
+        for (uint64_t k = part; k < 1024; k += 8) {
             uint64_t v0, v1;
             memcpy(&v0, p + ((k * step) >> 16) * 8, 8);
-            memcpy(&v1, p + (((k + 1) * step) >> 16) * 8, 8);
+            memcpy(&v1, p + (((k + 4) * step) >> 16) * 8, 8);
             h0 = (h0 ^ v0) * 0x100000001B3ull; h0 ^= h0 >> 29;
             h1 = (h1 ^ v1) * 0x100000001B3ull; h1 ^= h1 >> 29;
         }
@@ -1366,15 +1378,17 @@ static void upload_texture_slow(NvnTexture *t, TexBackend *b, bool linear, uint6
     }
     if (!full) {
         prof_tex_samples++;
-        uint64_t sh = fnv_sample(mem, total);
-        if (sh == b->sample_hash) return;
+        uint32_t part = (uint32_t)((frame + ((uintptr_t)b >> 6)) >> 3) & 3;  // (looked at every 8th frame: upload_texture)
+        if (fnv_sample(mem, total, part) == b->sample_hash[part]) return;
     }
     prof_tex_full++; prof_tex_full_bytes += total; if (b->dynamic) prof_tex_dyn++;
     uint64_t h = hash_full(mem, total);
     b->full_frame = frame;
-    uint64_t old_sample = b->sample_hash;
-    b->sample_hash = fnv_sample(mem, total);
-    if (by_watch && b->uploaded && h != b->data_hash && b->sample_hash == old_sample) {
+    uint64_t old_sample[4];
+    memcpy(old_sample, b->sample_hash, sizeof old_sample);
+    for (uint32_t part = 0; part < 4; part++)  // (up to 8 KB every part is all of it)
+        b->sample_hash[part] = part && total <= 8192 ? b->sample_hash[0] : fnv_sample(mem, total, part);
+    if (by_watch && b->uploaded && h != b->data_hash && !memcmp(b->sample_hash, old_sample, sizeof old_sample)) {
         static int n;  // (what the sampled check alone would have missed)
         if (n++ < 30) LOG("[tex] a change the sampled check missed: %p %ux%u f%#x addr %llx (%llu KB, frame %llu)\n", (void *)t,
                           t->width, t->height, t->format, (unsigned long long)t->addr, (unsigned long long)(total >> 10),
@@ -1691,6 +1705,23 @@ void vk_tex_prefetch(void) {
     // Keep the full 3 ms budget while a stage loads, but tighten the in-play budget to fit inside an 8.3 ms (120 FPS)
     // or 16.7 ms (60 FPS) frame so background texture prefetch never causes 20-30 ms frame spikes.
     double budget = budget_env > 0 ? budget_env : (loading ? 3.0 : (odyssey_native_120_enabled() ? 0.75 : 1.5));
+    // A scene on the screen, its first seconds too: only the time this frame has left. Spent on top of a frame's own
+    // lists they made the first two seconds in the Sand Kingdom miss every 12th refresh (Steam Deck: lists 13-17 ms and
+    // 3-10 ms of this). ODYSSEY_PREFETCH_SPARE=0: as before.
+    extern uint64_t odyssey_scene_age(void);
+    extern _Atomic uint64_t g_rq_idle_ns;  // (rqueue.c)
+    bool shown = odyssey_scene_age() > 0;
+    static uint64_t frame_t0, frame_idle;
+    static int spare_on = -1;
+    if (spare_on < 0) { const char *e = getenv("ODYSSEY_PREFETCH_SPARE"); spare_on = !e || atoi(e); }
+    uint64_t now_ns = SDL_GetTicksNS(), idle_ns = atomic_load_explicit(&g_rq_idle_ns, memory_order_relaxed);
+    double busy = frame_t0 ? ((double)(now_ns - frame_t0) - (double)(idle_ns - frame_idle)) / 1e6 : 0;
+    frame_t0 = now_ns, frame_idle = idle_ns;
+    if (shown && spare_on && budget_env <= 0) {
+        double spare = 1000.0 / odyssey_native_hz() - busy - 2.0;
+        if (spare < budget) budget = spare;
+        if (budget < 0.3) return;
+    }
     // A whole scan that found nothing to upload is not repeated until a texture is initialized or a load starts: in play
     // it walked the whole texture table at every present for nothing - 3.7% of the render thread in Metro at 120 FPS
     // (the large textures it leaves for loads came back every time)
@@ -1702,7 +1733,8 @@ void vk_tex_prefetch(void) {
     // + compute decode from overshooting the 0.75-1.5 ms 120 FPS budget); keep 256 KB for CPU-decoded ASTC.
     uint64_t play_cap = (g_vk.feat_astc || vk_astc_gpu_ready()) ? (512u << 10) : (256u << 10);
     NvnTexture *c[64];
-    int n = nvn_untouched_textures(c, 64, loading ? 0 : play_cap);
+    bool any_size = loading && !(shown && spare_on);
+    int n = nvn_untouched_textures(c, 64, any_size ? 0 : play_cap);
     if (!n) { idle_inits = inits, idle_loading = loading; return; }
     uint64_t t0 = SDL_GetTicksNS();
     static uint64_t done, total_ns;
@@ -1729,7 +1761,7 @@ void vk_tex_prefetch(void) {
         }
         // (in play, small ones only: a large one - a CPU-decoded ASTC texture - can take tens of ms, and it may never
         // be drawn; while a stage loads or settles, all)
-        if (!loading && tegra_total_size(&t->layout) > play_cap) continue;
+        if (!any_size && tegra_total_size(&t->layout) > play_cap) continue;
         t_prefetch = true;
         TexBackend *b = tex_backend(t);  // (not vk_tex: no read for frame interpolation's bookkeeping)
         if (!b->gpu_owned) upload_texture(t, b);

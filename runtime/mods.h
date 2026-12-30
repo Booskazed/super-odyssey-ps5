@@ -29,7 +29,7 @@ enum { MOD_CODE_NONE, MOD_CODE_ACTIVE, MOD_CODE_NEEDS_GAME, MOD_CODE_NEEDS_OS, M
 // the log say why, in this OS's words)
 // MOD_CODE_NEEDS_ONLINE: a known code mod for these game files, with Online multiplayer (SMOO-Plus) off (settings.online,
 // settings_online): a code mod is for online play, so off the app is the vanilla one - as NEEDS_GAME, its code can't run
-// (and its romfs/ files still apply, as with every code mod that can't run)
+// (and its romfs/ files, made for that code, don't apply; the same for NEEDS_GAME and NEEDS_OS)
 // MOD_CODE_UNKNOWN: a code patch that isn't a known code mod: it can't be used (the log and the menu say so, as before)
 // MOD_CODE_OTHER: subsdk2, subsdk3, ... - only subsdk4 (LibHakkun) is supported
 
@@ -54,8 +54,10 @@ typedef struct {
     unsigned ptbr_paths, ptbr_matches;  // Caminhos conhecidos e hashes reconhecidos, um bit por arquivo.
 } ModInfo;
 
-// One file of a switched-on mod (runtime/services/fs.c): its path in the RomFS and on the host
-typedef struct { char *rel, *host; uint64_t size; int mod; bool used; } ModFile;
+// One file of a switched-on mod (runtime/services/fs.c): its path in the RomFS and on the host. `unpacked`: a folder named
+// like an archive (romfs/ObjectData/Mario.szs/ holding Mario.bfres, ...): its loose files go into the game's archive of
+// that name at start-up, replacing the game's files of the same names and adding the others (host: the folder; size 0)
+typedef struct { char *rel, *host; uint64_t size; int mod; bool used, unpacked; } ModFile;
 enum { MOD_REPLACED, MOD_ADDED, MOD_SKIPPED };
 
 #ifdef __cplusplus
@@ -86,6 +88,9 @@ int mods_applied(void);            // mods in use at this start (the crash notic
 bool mods_dir_url(char *out, size_t cap);  // file:// URL of mods/ (made if missing): the menu's "Open mods folder"
 // fs.c: the switched-on mods' files, sorted by path (case-insensitive), one per path - from the first mod in the list
 // that has it. mods_find looks one up; mods_tally counts what became of it (MOD_*) for the menu.
+// A known code mod that can't run here (another code mod on, another game version, this OS, Online off): neither its code
+// nor its files are used
+bool mods_refused(const ModInfo *m);
 int mods_files(ModFile **out);
 ModFile *mods_find(ModFile *v, int n, const char *rel);
 void mods_tally(int mod, int what);

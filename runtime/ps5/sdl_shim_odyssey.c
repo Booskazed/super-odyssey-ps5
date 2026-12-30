@@ -1,6 +1,8 @@
 // SDL calls of Odyssey's runtime beyond Savage Wind's (sdl_shim_odyssey.h). The window's and the gamepad's are in
 // runtime/ps5/window.c and input.c, SDL_WasInit in audio.c.
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <pthread.h>
@@ -27,6 +29,7 @@ struct SDL_Thread {
 };
 static void *thread_main(void *arg) {
     SDL_Thread *t = arg;
+    ps5_thread_level(PS5_THREAD_LEVEL);  // (as SDL: not the priority of the thread that made it)
     t->status = t->fn(t->data);
     return NULL;
 }
@@ -63,11 +66,14 @@ void SDL_DetachThread(SDL_Thread *t) {
 // shows the finished picture. Seen on a first play (14.42, 2026-12-29): 0.35-0.78 s in vkAcquireNextImageKHR again and
 // again while shaders were built, never once they were done. So the builds go behind the rest (ps5_thread_behind), and
 // further behind when nothing waits for them (SDL_THREAD_PRIORITY_LOW).
+// And the few whose time is the point - the vsync clock, the presenter, the sound, RADV's two - go ahead of the game's, as
+// the desktop has them (plat_thread_realtime), the game's main thread and the renderer's one step ahead of its loaders
+// (plat_thread_guest_priority).
 // The system's scale: 256 first, 767 last, 700 for a title's threads.
 enum { PRIO_FIRST = 256, PRIO_LAST = 767 };
 static int prio_title, prio_policy;  // (prio_title 0: not known, priorities are left alone)
 static pthread_once_t prio_once = PTHREAD_ONCE_INIT;
-static __thread bool thread_behind;
+static __thread int thread_ahead;  // (ps5_thread_level)
 static void prio_read(void) {
     struct sched_param sp = {0};
     int rc = pthread_getschedparam(pthread_self(), &prio_policy, &sp);
@@ -78,18 +84,21 @@ static void prio_read(void) {
 bool SDL_SetCurrentThreadPriority(SDL_ThreadPriority priority) {
     pthread_once(&prio_once, prio_read);
     if (!prio_title) return false;
-    int room = PRIO_LAST - prio_title;
-    struct sched_param sp = {.sched_priority = prio_title + (priority == SDL_THREAD_PRIORITY_LOW ? room * 3 / 4
-                                                             : thread_behind ? room / 4 : 0)};
+    int at = prio_title - thread_ahead;
+    if (priority == SDL_THREAD_PRIORITY_LOW) at = prio_title + (PRIO_LAST - prio_title) * 3 / 4;
+    struct sched_param sp = {.sched_priority = at < PRIO_FIRST ? PRIO_FIRST : at > PRIO_LAST ? PRIO_LAST : at};
     int rc = pthread_setschedparam(pthread_self(), prio_policy, &sp);
     static _Atomic int said;
     if (rc && atomic_fetch_add(&said, 1) < 4) ps5_logf("[ps5] thread priority %d refused: %d\n", sp.sched_priority, rc);
     return rc == 0;
 }
-void ps5_thread_behind(void) {
-    thread_behind = true;
+int ps5_thread_level(int ahead) {
+    int was = thread_ahead;
+    thread_ahead = ahead;
     SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_NORMAL);
+    return was;
 }
+void ps5_thread_behind(void) { ps5_thread_level(PS5_THREAD_BEHIND); }
 
 // ---- paths
 bool SDL_GetPathInfo(const char *path, SDL_PathInfo *info) {
@@ -111,6 +120,68 @@ bool SDL_CreateDirectory(const char *path) {
     return !mkdir(p, 0777) || errno == EEXIST;
 }
 bool SDL_RenamePath(const char *oldpath, const char *newpath) { return rename(oldpath, newpath) == 0; }
+bool SDL_RemovePath(const char *path) { return !remove(path) || errno == ENOENT; }
+int SDL_setenv_unsafe(const char *name, const char *value, int overwrite) { return setenv(name, value, overwrite); }
+char *SDL_strcasestr(const char *s, const char *find) {
+    size_t n = strlen(find);
+    for (;; s++) {
+        size_t i = 0;
+        while (i < n && s[i] && tolower((unsigned char)s[i]) == tolower((unsigned char)find[i])) i++;
+        if (i == n) return (char *)(uintptr_t)s;
+        if (!*s) return NULL;
+    }
+}
+// shortcut: one folder, and a pattern of one * (its only caller's "*.ride": hle/odyssey_ride.c)
+char **SDL_GlobDirectory(const char *path, const char *pattern, uint32_t flags, int *count) {
+    (void)flags;
+    if (count) *count = 0;
+    DIR *d = opendir(path);
+    if (!d) { ps5_sdl_error("no such folder"); return NULL; }
+    const char *star = pattern ? strchr(pattern, '*') : NULL;
+    size_t before = star ? (size_t)(star - pattern) : 0, after = star ? strlen(star + 1) : 0, n = 0, room = 0;
+    char **found = NULL;
+    for (struct dirent *e; (e = readdir(d));) {
+        size_t len = strlen(e->d_name);
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || len < before + after ||
+            (star ? strncmp(e->d_name, pattern, before) || strcmp(e->d_name + len - after, star + 1)
+                  : pattern && strcmp(e->d_name, pattern))) continue;
+        if (n == room) {
+            char **more = realloc(found, (room = room ? room * 2 : 32) * sizeof *found);
+            if (!more) break;
+            found = more;
+        }
+        if (!(found[n] = strdup(e->d_name))) break;
+        n++;
+    }
+    closedir(d);
+    // (as SDL's: the list and its names in one block, ending in NULL)
+    size_t size = (n + 1) * sizeof(char *);
+    for (size_t i = 0; i < n; i++) size += strlen(found[i]) + 1;
+    char **list = malloc(size);
+    if (list) {
+        char *at = (char *)(list + n + 1);
+        for (size_t i = 0; i < n; i++) {
+            size_t len = strlen(found[i]) + 1;
+            list[i] = memcpy(at, found[i], len);
+            at += len;
+        }
+        list[n] = NULL;
+        if (count) *count = (int)n;
+    }
+    for (size_t i = 0; i < n; i++) free(found[i]);
+    free(found);
+    return list;
+}
+
+// ---- files
+SDL_IOStream *SDL_IOFromFile(const char *file, const char *mode) {
+    FILE *f = fopen(file, mode);
+    if (!f) ps5_sdl_error("the file could not be opened");
+    return (SDL_IOStream *)f;
+}
+size_t SDL_ReadIO(SDL_IOStream *s, void *data, size_t size) { return fread(data, 1, size, (FILE *)s); }
+size_t SDL_WriteIO(SDL_IOStream *s, const void *data, size_t size) { return fwrite(data, 1, size, (FILE *)s); }
+bool SDL_CloseIO(SDL_IOStream *s) { return fclose((FILE *)s) == 0; }
 
 // ---- surfaces, the renderer, message boxes: none
 bool SDL_ShowSimpleMessageBox(uint32_t flags, const char *title, const char *message, SDL_Window *window) {
@@ -130,6 +201,17 @@ bool SDL_RunOnMainThread(SDL_MainThreadCallback cb, void *userdata, bool wait) {
     cb(userdata);
     return true;
 }
+bool SDL_SetHintWithPriority(const char *name, const char *value, SDL_HintPriority p) { (void)name, (void)value, (void)p; return false; }
+SDL_Surface *SDL_CreateSurface(int w, int h, SDL_PixelFormat f) {
+    (void)w, (void)h, (void)f;
+    ps5_sdl_error("no SDL surfaces on the PS5");
+    return NULL;
+}
+SDL_Cursor *SDL_CreateColorCursor(SDL_Surface *s, int x, int y) { (void)s, (void)x, (void)y; return NULL; }
+SDL_Cursor *SDL_GetDefaultCursor(void) { return NULL; }
+SDL_Cursor *SDL_GetCursor(void) { return NULL; }
+bool SDL_SetCursor(SDL_Cursor *c) { (void)c; return false; }
+void SDL_DestroyCursor(SDL_Cursor *c) { (void)c; }
 SDL_Surface *SDL_CreateSurfaceFrom(int w, int h, SDL_PixelFormat f, void *p, int pitch) {
     (void)w, (void)h, (void)f, (void)p, (void)pitch;
     ps5_sdl_error("no SDL surfaces on the PS5");
@@ -174,6 +256,7 @@ SDL_hid_device *SDL_hid_open_path(const char *path) { (void)path; return NULL; }
 int SDL_hid_close(SDL_hid_device *d) { (void)d; return 0; }
 int SDL_hid_send_feature_report(SDL_hid_device *d, const unsigned char *b, size_t n) { (void)d, (void)b, (void)n; return -1; }
 int SDL_hid_get_feature_report(SDL_hid_device *d, unsigned char *b, size_t n) { (void)d, (void)b, (void)n; return -1; }
+int SDL_hid_read_timeout(SDL_hid_device *d, unsigned char *b, size_t n, int ms) { (void)d, (void)b, (void)n, (void)ms; return -1; }
 
 // ---- the overlay menu's (runtime/ui/menu.mm): the TV as the one display, its mode the system's
 void SDL_Log(const char *fmt, ...) {

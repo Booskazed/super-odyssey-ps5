@@ -10,6 +10,7 @@
 #include "diagnostics.h"
 #include "paths.h"
 #include "settings.h"
+#include "smooit.h"
 #include "smoo_install.h"
 #include "hle.h"
 #include "kernel.h"
@@ -211,6 +212,27 @@ void codemod_off(void) {
     s->mod = NULL;  // (its path, hash and base stay: only what runs is none)
 }
 
+// The server picked in the menu, and smoo.it's list, for the online mod about to run (runtime/smooit.h)
+static void give_mod_server(void) {
+    extern const char *fs_save_dir(void);  // services/fs.c: the save profile's
+    const char *server = settings_smoo_server();
+    char sd[1100];
+    snprintf(sd, sizeof sd, "%s/sdcard", fs_save_dir());
+    SmooServer list[SMOOIT_MAX_SERVERS];
+    smooit_mod_list(sd, list, smooit_list(list, SMOOIT_MAX_SERVERS));
+    if (!codemod_state()->mod->reads_server) return;  // (an older build: its keyboard is filled in with the pick, hle/swkbd.c)
+    bool picked = server == g_settings.smoo_server;  // (else ODYSSEY_SMOO_SERVER, for this start only)
+    if (!server[0] || (picked && !strcmp(server, g_settings.smoo_server_used))) return;
+    if (!smooit_mod_server(sd, server)) {
+        LOG("[online] the picked server \"%s\" couldn't be given to the mod\n", server);
+        return;
+    }
+    LOG("[online] the mod uses the picked server from this start: %s\n", server);
+    if (!picked) return;
+    snprintf(g_settings.smoo_server_used, sizeof g_settings.smoo_server_used, "%s", server);
+    settings_save();
+}
+
 static void boot(const char *root) {
     char exefs[1024], romfs[1024], npdm_path[1024];
     snprintf(exefs, sizeof exefs, "%s/exefs", root);
@@ -251,6 +273,7 @@ static void boot(const char *root) {
     // A code mod's text as loaded, for its trampolines' backups (runtime/dispatch.c: rt_tramp_init). Nothing without one.
     if (loader_module("subsdk4")) rt_tramp_init();
     { extern void settings_load(void); settings_load(); }
+    if (codemod_state()->mod) give_mod_server();
     kernel_init();
     dispatch_init();
     if (game_is_odyssey()) {
@@ -305,7 +328,8 @@ static int mem_trace(void *arg) {
 // (default 20) into the game, stop as that kind of crash does - the same error lines as the real ones. vram: a Vulkan
 // call out of device memory; ram: out of host memory; devlost: Vulkan device lost; illegal: an illegal instruction;
 // fatal: another FATAL error; segv: an access violation; ram-segv: an access violation with memory reported low
-// (ODYSSEY_TEST_MEMORY_LOW). missing-file is in services/fs.c: the RomFS image opened under a name that isn't there.
+// (ODYSSEY_TEST_MEMORY_LOW); heap: malloc's own lists overwritten, noticed inside a later malloc (its lock held: #304).
+// missing-file is in services/fs.c: the RomFS image opened under a name that isn't there.
 static int test_crash(void *arg) {
     const char *kind = arg, *after = getenv("ODYSSEY_TEST_CRASH_AFTER");
     SDL_Delay((Uint32)((after ? atof(after) : 20) * 1000));
@@ -315,6 +339,14 @@ static int test_crash(void *arg) {
     if (!strcmp(kind, "devlost")) FATAL("vkQueueSubmit(g_vk.queue, 1, &si, fence) failed: %d (%s:%d)\n", -4, __FILE__, __LINE__);
     if (!strcmp(kind, "illegal")) __builtin_trap();
     if (!strcmp(kind, "fatal")) FATAL("test: the game asked for something the PC port does not have yet\n");
+    if (!strcmp(kind, "heap")) {
+        static char *volatile block[256];
+        // (2,000 bytes: larger than what a thread keeps for itself, whose check comes without the lock)
+        for (int i = 0; i < 256; i++) block[i] = malloc(2000);
+        for (int i = 0; i < 256; i += 2) free(block[i]);
+        for (int i = 0; i < 256; i += 2) memset(block[i], 0x5a, 16);
+        for (int i = 0; i < 256; i++) block[i] = malloc(2000);
+    }
     if (!strcmp(kind, "ram-segv")) {
 #ifdef _WIN32
         _putenv_s("ODYSSEY_TEST_MEMORY_LOW", "1");
@@ -355,7 +387,6 @@ int main(int argc, char **argv) {
 #else
     setvbuf(stderr, NULL, _IOLBF, 0);
 #endif
-    { extern void input_steam_motion_prepare(void); input_steam_motion_prepare(); }  // (before SDL sees controllers)
 #ifdef __linux__
     // Setup's shader pass compiles every program in the game files once into the driver's own disk cache (~650 MB on
     // NVIDIA, 2026-11-19), from which the game's first draws take them in ~0.1 ms; Mesa's default limit is 1 GB, shared
@@ -398,6 +429,9 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+#ifndef __APPLE__
+    { extern void vk_driver_cache_here(void); vk_driver_cache_here(); }  // (before anything loads the graphics driver)
+#endif
     if (launcher_prepare) {  // (no window, nothing else of the game: the game files and the game code, then exit)
         extern int setup_prepare_cli(const char *game);
         return setup_prepare_cli(launcher_game);
@@ -478,6 +512,9 @@ int main(int argc, char **argv) {
     // Extended memory (#279, rt.h HEAP_MAX): the guest window grows before anything of the game is in it - after the
     // configuration page, so turning it on there applies to this start. Kept for the whole process (reboots too).
     { extern void settings_load(void); settings_load(); }
+#ifdef _WIN32
+    plat_big_cache_cores(g_settings.big_cache_cores);
+#endif
     kernel_memory_layout_init(g_settings.extended_memory);
     for (;;) {
         boot(root);

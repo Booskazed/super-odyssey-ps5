@@ -172,6 +172,7 @@ static void audio_account(int32_t result, uint64_t now) {
 
 static void *audio_worker(void *arg) {
     (void)arg;
+    plat_thread_realtime((uint64_t)AUDIO_GRAIN * 1000000000ull / AUDIO_RATE);
     int16_t out[AUDIO_GRAIN * 2];
     for (;;) {
         lock();

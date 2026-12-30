@@ -22,6 +22,10 @@ const char *SDL_GetCurrentAudioDriver(void);
 #define SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN "SDL_WINDOW_ACTIVATE_WHEN_SHOWN"
 #define SDL_PROP_WINDOW_WIN32_HWND_POINTER "SDL.window.win32.hwnd"
 #define SDL_INIT_JOYSTICK 0x00000200u
+#define SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES "SDL_GAMECONTROLLER_IGNORE_DEVICES"
+#define SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT"
+typedef enum { SDL_HINT_DEFAULT, SDL_HINT_NORMAL, SDL_HINT_OVERRIDE } SDL_HintPriority;
+bool SDL_SetHintWithPriority(const char *name, const char *value, SDL_HintPriority priority);
 
 // ---- threads (pthreads)
 typedef struct SDL_Thread SDL_Thread;
@@ -41,6 +45,17 @@ typedef struct { SDL_PathType type; uint64_t size; SDL_Time create_time, modify_
 bool SDL_GetPathInfo(const char *path, SDL_PathInfo *info);
 bool SDL_CreateDirectory(const char *path);
 bool SDL_RenamePath(const char *oldpath, const char *newpath);
+bool SDL_RemovePath(const char *path);
+char **SDL_GlobDirectory(const char *path, const char *pattern, uint32_t flags, int *count);  // (SDL_free the list)
+char *SDL_strcasestr(const char *haystack, const char *needle);
+int SDL_setenv_unsafe(const char *name, const char *value, int overwrite);
+
+// ---- files (stdio's)
+typedef struct SDL_IOStream SDL_IOStream;
+SDL_IOStream *SDL_IOFromFile(const char *file, const char *mode);
+size_t SDL_ReadIO(SDL_IOStream *stream, void *data, size_t size);
+size_t SDL_WriteIO(SDL_IOStream *stream, const void *data, size_t size);
+bool SDL_CloseIO(SDL_IOStream *stream);
 
 // ---- the window (the display plane, runtime/ps5/window.c)
 typedef uint32_t SDL_WindowID;
@@ -75,9 +90,11 @@ bool SDL_ShowSimpleMessageBox(uint32_t flags, const char *title, const char *mes
 // ---- surfaces and the renderer: none (screenshots and the window icon are skipped)
 typedef uint32_t SDL_PixelFormat;
 #define SDL_PIXELFORMAT_ABGR8888 0x16762004u
+#define SDL_PIXELFORMAT_RGBA32 SDL_PIXELFORMAT_ABGR8888
 typedef struct SDL_Surface { uint32_t flags; SDL_PixelFormat format; int w, h, pitch; void *pixels; int refcount;
                              void *reserved; } SDL_Surface;
 typedef struct SDL_Renderer SDL_Renderer;
+SDL_Surface *SDL_CreateSurface(int w, int h, SDL_PixelFormat format);
 SDL_Surface *SDL_CreateSurfaceFrom(int w, int h, SDL_PixelFormat format, void *pixels, int pitch);
 void SDL_DestroySurface(SDL_Surface *surface);
 SDL_Surface *SDL_LoadPNG(const char *file);
@@ -88,6 +105,13 @@ SDL_Renderer *SDL_CreateRenderer(SDL_Window *window, const char *name);
 void SDL_DestroyRenderer(SDL_Renderer *renderer);
 SDL_Surface *SDL_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect);
 bool SDL_RenderPresent(SDL_Renderer *renderer);
+// (no hardware mouse pointer either: ui/game_cursor.mm's is drawn with the menu)
+typedef struct SDL_Cursor SDL_Cursor;
+SDL_Cursor *SDL_CreateColorCursor(SDL_Surface *surface, int hot_x, int hot_y);
+SDL_Cursor *SDL_GetDefaultCursor(void);
+SDL_Cursor *SDL_GetCursor(void);
+bool SDL_SetCursor(SDL_Cursor *cursor);
+void SDL_DestroyCursor(SDL_Cursor *cursor);
 
 // ---- gamepads beyond the one DualSense's basics (runtime/ps5/input.c)
 typedef struct { Uint8 data[16]; } SDL_GUID;
@@ -157,6 +181,7 @@ SDL_hid_device *SDL_hid_open_path(const char *path);
 int SDL_hid_close(SDL_hid_device *dev);
 int SDL_hid_send_feature_report(SDL_hid_device *dev, const unsigned char *data, size_t length);
 int SDL_hid_get_feature_report(SDL_hid_device *dev, unsigned char *data, size_t length);
+int SDL_hid_read_timeout(SDL_hid_device *dev, unsigned char *data, size_t length, int milliseconds);
 
 #ifdef __cplusplus
 }

@@ -43,19 +43,6 @@ void ps5_exit_title(void) {
     for (;;) sleep(1);
 }
 
-// A system notification (the corner pop-up): why the title closes
-int sceKernelSendNotificationRequest(int, void *, size_t, int);
-static void notify(const char *fmt, ...) {
-    struct { char reserved[45]; char message[3075]; } request;
-    memset(&request, 0, sizeof request);
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(request.message, sizeof request.message, fmt, ap);
-    va_end(ap);
-    fprintf(stderr, "[ps5] %s\n", request.message);
-    sceKernelSendNotificationRequest(0, &request, sizeof request, 0);
-}
-
 // The first start's work (setup_main, on a thread of its own) and what the screen shows of it (setup_run)
 void ui_window_init(void);  // runtime/nvn/vulkan/device.c
 void vk_present_progress(float done, const char *const lines[4]);
@@ -229,7 +216,7 @@ static void setup_run(void) {
     int rc = pthread_create(&thread, &attr, setup_main, NULL);
     pthread_attr_destroy(&attr);
     if (rc) {
-        notify("Super Odyssey can't start: no thread for its setup (%d)", rc);
+        ps5_notify("Super Odyssey can't start: no thread for its setup (%d)", rc);
         ps5_exit_title();
     }
     uint64_t t0 = plat_now_ns();
@@ -256,7 +243,7 @@ static void setup_run(void) {
         if (screen) vk_present_progress(1, (const char *const[]){"Setting up Super Odyssey", "100%", "Starting the game", ""});
         return;
     }
-    notify("Super Odyssey can't start: %s", g_setup.why);
+    ps5_notify("Super Odyssey can't start: %s", g_setup.why);
     ui_window_init();  // (nothing when it is open)
     for (int i = 0; i < 300; i++) {
         vk_present_progress(-1, (const char *const[]){"Super Odyssey can't start", "", g_setup.why,
@@ -264,6 +251,54 @@ static void setup_run(void) {
         usleep(100000);
     }
     ps5_exit_title();
+}
+
+// The graphics, prepared once: every shader of the player's game files translated and compiled ahead (nvn/vulkan/exec.c
+// vk_prepare_here), so that none is while playing. After the first start, after an update that changes what they are
+// made of, or asked for in the menu (Compile shaders). Circle passes it: the game starts, the rest is for next time.
+bool vk_prepare_due(void);  // runtime/nvn/vulkan/device.c, exec.c
+bool vk_prepare_start(void);
+bool vk_prepare_over(void);
+void vk_prepare_end(void);
+void vk_prepare_stop(void);
+void vk_prepare_warmup(void);
+int vk_prepare_progress(int *done, int *total);
+
+static void shaders_run(void) {
+    if (vk_prepare_due()) {
+        ui_window_init();  // (nothing when the setup opened it)
+        if (vk_prepare_start()) {
+            // (Latin-1, as nvn/kbprompts.c draws it)
+            bool fr = !strncmp(settings_language(), "fr", 2), passed = false;
+            const char *title = fr ? "Pr\xe9" "paration des graphismes" : "Preparing the graphics";
+            float shown = 0;
+            while (!vk_prepare_over()) {
+                SDL_Event e;
+                while (SDL_PollEvent(&e))
+                    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_EAST && !passed)
+                        vk_prepare_stop(), passed = true;
+                int done = 0, total = 0, phase = vk_prepare_progress(&done, &total);
+                float part = total ? (float)done / (float)total : 0;
+                static const float from[] = {0, 0.05f, 0.45f, 1};
+                shown = fmaxf(shown, from[phase] + (from[phase + 1] - from[phase]) * part);
+                static const char *const en_steps[] = {"Reading the game's files", "Translating the effects", "Compiling the effects"};
+                static const char *const fr_steps[] = {"Lecture des fichiers du jeu", "Traduction des effets", "Compilation des effets"};
+                char percent[16], step[128];
+                snprintf(percent, sizeof percent, "%d%%", (int)(shown * 100));
+                if (total) snprintf(step, sizeof step, fr ? "%s : %d sur %d" : "%s: %d of %d", (fr ? fr_steps : en_steps)[phase], done, total);
+                else snprintf(step, sizeof step, "%s", (fr ? fr_steps : en_steps)[phase]);
+                const char *note = passed ? (fr ? "Le jeu d\xe9" "marre ; la suite au prochain lancement"
+                                                : "Starting the game; the rest at the next start")
+                                          : (fr ? "Une seule fois, environ 5 minutes : le jeu sera plus fluide ensuite.   Rond : passer"
+                                                : "Only once, about 5 minutes: the game runs smoother after it.   Circle: skip");
+                vk_present_progress(shown, (const char *const[]){title, percent, step, note});
+                usleep(50000);
+            }
+            vk_prepare_end();
+            vk_present_progress(1, (const char *const[]){title, "", fr ? "Lancement du jeu" : "Starting the game", ""});
+        }
+    }
+    vk_prepare_warmup();
 }
 
 int main(void) {
@@ -279,11 +314,13 @@ int main(void) {
     // RADV's own disk cache is off (a database under /app0): the renderer keeps its pipeline caches in the data root
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     mkdir(DATA_ROOT, 0777);
+    ps5_log_file_open(DATA_ROOT);  // (what happened is there after a crash: log.txt, the sessions before it log.1.txt ...)
     setenv("ODYSSEY_DATA_ROOT", DATA_ROOT, 0);
     setenv("ODYSSEY_NO_CONFIG", "1", 1);  // (no configuration page: the settings file in the data root)
-    // The desktop's shader preparation runs in a process of its own (plat_spawn): none here, so the start's warm-up -
-    // the pipelines of earlier runs, from cache/ - isn't held for it (nvn/vulkan/device.c prewarm_held)
-    setenv("ODYSSEY_PREWARM_BEFORE_PREP", "1", 1);
+
+    // Shaders are built ahead while the game and its shaders hold less than this (nvn/vulkan/exec.c preload_room: a PC's
+    // quarter of its RAM would be less than the game's own 3 GB here)
+    setenv("ODYSSEY_PRELOAD_MEM_MB", "6144", 0);
     plat_init();
     rt_paths_init();  // (the data root becomes the working directory: runtime/ps5/vcwd.c)
     extern int vcwd_self_test(void);
@@ -296,6 +333,7 @@ int main(void) {
     kernel_memory_layout_init(false);  // (extended memory: the window can't grow on the PS5, platform/ps5.c)
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) LOG("[audio] AudioOut init failed: %s\n", SDL_GetError());
     setup_run();
+    shaders_run();
     rt_main_boot("extracted");
     int reboot = ui_run();  // (window loop; returns when a restart is asked for)
     LOG("[ps5] %s requested: no in-place restart on the PS5, the title closes (start it again)\n",

@@ -63,6 +63,12 @@ jobs:
         run: make deps-windows
       - name: Game code generator (make gen-helper)
         run: make gen-helper PY312=python
+      # (ziglang.org can be slow: 90 MB took over ten minutes, 2026-12-23. The script checks the hash of a kept file too)
+      - name: Cache the compiler download
+        uses: actions/cache@v4
+        with:
+          path: build/zig-dl
+          key: zig-dl-win-${{ hashFiles('tools/fetch_zig.sh') }}
       - name: Compiler for the setup (tools/fetch_zig.sh)
         run: tools/fetch_zig.sh
       - name: Upscaler runtimes (tools/fetch_upscalers.sh)
@@ -82,12 +88,10 @@ jobs:
         env:
           ODYSSEY_TEST_NETWORK: '1'
         run: |
-          ZIP="$(cygpath -m "$RUNNER_TEMP")/SMOO-Plus-SR-1.0.0-recomp.zip"
-          curl -fsSL --proto '=https' --proto-redir '=https' -o "$ZIP" \
-            "https://github.com/mitch030504/SMOO-Plus/releases/download/sr-1.0.0-recomp.1/SMOO-Plus-SR-1.0.0-recomp.zip"
-          SHA=$(sed -n 's/.*CODEMOD_SMOO_ZIP_SHA256 "\([0-9a-f]*\)".*/\1/p' runtime/codemod.h)
-          echo "$SHA  $ZIP" | sha256sum -c -
-          make test-smoo-install SMOO_ZIP="$ZIP"
+          ZIP="$(cygpath -m "$RUNNER_TEMP")/smoo-plus.zip"
+          tools/fetch_smoo_zip.sh "$ZIP"
+          tools/fetch_smoo_zip.sh "${ZIP%.zip}-141.zip" 141
+          make test-smoo-install SMOO_ZIP="$ZIP" SMOO_ZIP141="${ZIP%.zip}-141.zip"
       - name: Package (make dist)
         run: make -j4 dist
       - name: Contents

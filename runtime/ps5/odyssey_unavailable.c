@@ -16,6 +16,8 @@
 // ---- Discord, the updater, downloads, other controllers
 void discord_start(void) {}
 void discord_set_stage(const char *stage) { (void)stage; }
+const char *discord_kingdom_of(const char *stage) { (void)stage; return NULL; }  // (a recording is then named after its stage)
+const char *discord_kingdom_now(void) { return NULL; }
 void updater_auto_check(void) {}
 // (UPD_UNCONFIGURED: the menu's Updates row says there is nothing to check)
 void updater_status(UpdStatus *out) { if (out) memset(out, 0, sizeof *out), out->state = UPD_UNCONFIGURED; }

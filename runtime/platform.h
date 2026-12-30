@@ -20,6 +20,16 @@ extern "C" {
 void ps5_logf(const char *format, ...) __attribute__((format(printf, 1, 2)));
 void ps5_log_init(bool sync);
 void ps5_log_fatal_mode(void);
+void ps5_log_file_open(const char *dir);  // every line also into <dir>/log.txt from now on; the last sessions' are kept
+const char *ps5_log_file(void);           // its path, "" before that
+void ps5_notify(const char *format, ...) __attribute__((format(printf, 1, 2)));  // a system notification, and the log
+// How far ahead of the title's other threads the calling one runs from now on (runtime/ps5/sdl_shim_odyssey.c; threads
+// it starts are born with it). Returns what it was.
+enum { PS5_THREAD_REALTIME = 100, PS5_THREAD_AHEAD = 30, PS5_THREAD_LEVEL = 0, PS5_THREAD_BEHIND = -16 };
+int ps5_thread_level(int ahead);
+uint64_t plat_memory_left(void);  // direct memory left in one piece: everything the game and the GPU use comes from it
+int plat_cpu_count(void);         // hardware threads the title may run on
+void plat_thread_heap_own(void);  // malloc of the calling thread in an arena of its own (runtime/ps5/heap_arenas.c)
 bool plat_guest_is_committed(uint64_t addr, size_t size);
 void plat_guest_access_lock(void);
 void plat_guest_access_unlock(void);
@@ -91,6 +101,10 @@ void plat_thread_guest_priority(bool high);
 // ---- process
 void plat_init(void);                                // first thing in main()
 bool plat_exe_path(char *buf, size_t size);
+#ifdef _WIN32
+bool plat_big_cache_there(void);     // a processor of which only some cores have the big L3 cache (Ryzen X3D with two groups)
+void plat_big_cache_cores(bool on);  // `big_cache_cores`: the game on those
+#endif
 bool plat_is_steam_deck(void);  // Valve's handheld (its settings: settings.c)
 void plat_exec(char *const argv[]);  // replace the process (NULL = same command line); returns only on failure
 #if defined(_WIN32) || defined(__linux__)
@@ -128,6 +142,7 @@ uint64_t plat_heap_bytes(void);     // ... of it in the process's heaps (malloc;
 void plat_heap_histogram(void);     // the heaps' blocks by size, to stderr (ODYSSEY_HEAP_HIST; Windows)
 void plat_heap_check(const char *where);  // ODYSSEY_HEAPCHECK=1: stop at the first check that finds the heap corrupted
 void plat_sample_this_thread(uint64_t now_ms);  // ODYSSEY_SAMPLE=<file>: sample this thread's stacks (Windows; profiling); now_ms: the clock samples are stamped with
+void plat_fatal_apart(void (*report)(void));  // runs a fatal error's report; Linux, after a crash: on a thread of its own
 void plat_fatal_notice(void);  // a fatal error is about to end the process: tell the user (Windows release: message box)
 #ifdef __linux__
 void plat_error_box(const char *text);  // an error message box that never waits on a hung zenity

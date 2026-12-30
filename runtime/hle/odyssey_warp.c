@@ -181,6 +181,12 @@ bool odyssey_scene_warming(void) {
     return !last || now - last > 2 || now - start < WARMUP_FRAMES;
 }
 
+// Frames since the stage's scene started (nvn/objects.c's frame reserve); 0 before the first and while a new one sets up
+uint64_t odyssey_scene_age(void) {
+    uint64_t start = g_scene_start;
+    return g_scene_new || !start ? 0 : renderer_present_count() + 1 - start;
+}
+
 bool odyssey_scene_cadence_warming(void) {
     // A skipped/delayed control call can make the shader warm-up heuristic
     // conservative for one frame. It must not switch the display cadence back
@@ -188,6 +194,20 @@ bool odyssey_scene_cadence_warming(void) {
     // hold the experimental draw loop at stock speed.
     uint64_t start = g_scene_start;
     return g_scene_new || !start || renderer_present_count() + 1 - start < WARMUP_FRAMES;
+}
+
+// The same for stereo 3D (hle/odyssey_120.c odyssey_native_120_enabled), with a settling window of two frames instead
+// of two seconds: a new scene is flat until its second draw is allowed, and two seconds of a flat picture after every
+// door, pipe and load showed. What the hold protects - 1.4.1's scene setup, which faulted in
+// TextureDataEx::reset when an extra draw came before the scene's first tick - is over at the first control call:
+// with no window at all (ODYSSEY_STEREO_WARMUP=0), strict pairs from the frame after it passed the Sand Kingdom's
+// load, a shop, the Odyssey's cabin, and the flights to the Wooded (the fault's own case), Lake and Metro Kingdoms.
+// ODYSSEY_STEREO_WARMUP=<frames> (tests; 120: as the other modes).
+bool odyssey_scene_starting(void) {
+    static long frames = -1;
+    if (frames < 0) { const char *e = getenv("ODYSSEY_STEREO_WARMUP"); frames = e && *e && atol(e) >= 0 ? atol(e) : 2; }
+    uint64_t start = g_scene_start;
+    return g_scene_new || !start || renderer_present_count() + 1 - start < (uint64_t)frames;
 }
 
 // First save load only. A title screen can idle indefinitely before this window starts.
@@ -255,8 +275,45 @@ static void game_fxaa(uint64_t scene) {
     if (lg && on != was) was = on, LOG("[fxaa] the game's filter %s, strength %g\n", on ? "on" : "off", *strength);
 }
 
+// ODYSSEY_TEST_UPSCALE_SEQ=<frame>,<frames each>,<method>,<method>,... (tests): from that frame on each method in turn, as
+// picked in the menu: off, dlss, fsr2, fsr3, fsr4, xess, smaa, fxaa. The log then says when the picture's HDR / grading
+// composite (exec.c glow_comp) starts or stops being drawn (#307: gone after some switches).
+static void upscale_seq(void) {
+    static const char *e;
+    static bool init;
+    if (!init) init = true, e = getenv("ODYSSEY_TEST_UPSCALE_SEQ");
+    if (!e || !*e) return;
+    extern uint64_t g_comp_variant_frame;  // (nvn/vulkan/exec.c)
+    uint64_t now = renderer_present_count();
+    static int was = -1, had = -1;
+    int has = now - g_comp_variant_frame < 6 || g_comp_variant_frame > now;
+    if (has != had) LOG("[comp] frame %llu: the composite's HDR / grading version %s\n", (unsigned long long)now, has ? "drawn" : "NOT drawn"), had = has;
+    uint64_t at = strtoull(e, NULL, 10);
+    const char *p = strchr(e, ',');
+    uint64_t each = p ? strtoull(p + 1, NULL, 10) : 0;
+    p = p ? strchr(p + 1, ',') : NULL;
+    if (!p || !each || now < at) return;
+    int k = (int)((now - at) / each);
+    for (int i = 0; i < k && p; i++) p = strchr(p + 1, ',');
+    if (!p || k == was) return;
+    was = k, p++;
+    static const struct { const char *name; int backend, aa; } M[] = {
+        {"off", -1, AA_OFF}, {"smaa", -1, AA_SMAA}, {"fxaa", -1, AA_FXAA}, {"dlss", TEMPORAL_DLSS, AA_OFF}, {"fsr2", TEMPORAL_FSR2, AA_OFF},
+        {"fsr3", TEMPORAL_FSR3, AA_OFF}, {"fsr4", TEMPORAL_FSR4, AA_OFF}, {"xess", TEMPORAL_XESS, AA_OFF}};
+    size_t n = strcspn(p, ",");
+    for (size_t i = 0; i < sizeof M / sizeof *M; i++)
+        if (strlen(M[i].name) == n && !strncmp(M[i].name, p, n)) {
+            g_settings.antialias = M[i].aa;
+            g_settings.temporal_off = M[i].backend < 0;
+            if (M[i].backend >= 0) g_settings.temporal_backend = M[i].backend;
+            LOG("[comp] frame %llu: upscaling %s\n", (unsigned long long)now, M[i].name);
+        }
+}
+
 static void stage_scene_control(Cpu *c) {
+    upscale_seq();
     atomic_fetch_add(&g_stage_ticks, 1);
+    { extern void odyssey_far_anim_apply(void); odyssey_far_anim_apply(); }
     uint64_t now = renderer_present_count() + 1;
     if (g_scene_new) {
         if (!g_first_scene_start) g_first_scene_start = now;
@@ -292,7 +349,9 @@ static void stage_scene_control(Cpu *c) {
     {
         extern void odyssey_hints_frame(Cpu *c, uint64_t holder, bool fresh);  // runtime/hle/odyssey_hints.c
         static uint64_t seen;
+        extern void odyssey_achievements_frame(Cpu *c, uint64_t holder, bool fresh);  // runtime/hle/odyssey_achievements.c
         odyssey_hints_frame(c, *(uint64_t *)(uintptr_t)(c->x[0] + STAGE_SCENE_HOLDER), seen != g_scene_start);
+        odyssey_achievements_frame(c, *(uint64_t *)(uintptr_t)(c->x[0] + STAGE_SCENE_HOLDER), seen != g_scene_start);
         seen = g_scene_start;
     }
     if (g_complete_at && now >= g_complete_at && now - g_scene_start > 60) {  // (a scene well under way)
@@ -329,7 +388,9 @@ static void stage_scene_control(Cpu *c) {
     // kingdom's arrival scene restarting it) overflowed the game's 512 KB scene heap ("sead halt") in some tours)
     if (g_next < g_nwarps && renderer_present_count() >= g_warps[g_next].at && now - g_scene_start > 120) warp_now(c, c->x[0]);
     surface_probe(c);
+    uint64_t scene = c->x[0];
     g_control(c);
+    { extern void odyssey_light_lists(Cpu *c, uint64_t scene); odyssey_light_lists(c, scene); }  // (hle/odyssey_light_lists.c)
 }
 
 // ---- ODYSSEY_LOG_SURFACE=<ticks> (debug; 1.4.1 and 1.0.0): every <ticks> gameplay ticks, the fluid surface each
@@ -603,6 +664,7 @@ static void boss_end_boot(void) {
 void odyssey_boot(void) {
     boss_end_boot();
     discord_start();  // (the game's own process: not the one that re-executes itself for its address layout)
+    { extern void odyssey_achievements_boot(void); odyssey_achievements_boot(); }  // (RecompLauncher's achievements)
     linread_boot();
     { extern void odyssey_pointer_boot(void); odyssey_pointer_boot(); }
     { extern void odyssey_options_boot(void); odyssey_options_boot(); }

@@ -51,9 +51,3 @@ generated141/
 # local assistant settings
 /.claude/settings.local.json
 tools/release.local.sh
-extracted/
-generated/
-build/
-.deps/
-ps5/dist/
-ps5/runtime/libc.prx

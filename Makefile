@@ -164,6 +164,7 @@ GENARCH  ?= -march=x86-64-v3  # AVX2 + FMA for the lifted FP/SIMD code (simd.h);
 GENFLAGS += -D_FILE_OFFSET_BITS=64 $(GENARCH)
 LDFLAGS  := -fuse-ld=lld -Wl,--stack,16777216 $(if $(DEPS),-L$(DEPS)/lib) -lSDL3 -lavformat -lavcodec -lavutil -lswscale \
             -lvulkan-1 -lwinmm -lole32 -lruntimeobject -lshell32 -lcomdlg32 -luuid -lshaderc_shared -l:libzstd.a -lpdh -lbcrypt -lwinhttp -lwintrust -lcrypt32 -lws2_32 \
+            -lwinpthread -ld3d11 -ldxgi -ldxguid \
             $(if $(CONSOLE),,-Wl$(comma)--subsystem$(comma)windows)  # no console window (log -> SuperOdysseyRecomp.log); CONSOLE=1: one
 BACKEND_SRC := $(wildcard runtime/nvn/vulkan/*.c) $(wildcard runtime/nvn/vulkan/*.cpp)
 BACKEND_OBJ := $(patsubst runtime/%.cpp,$(B)/rt/%.o,$(patsubst runtime/%.c,$(B)/rt/%.o,$(BACKEND_SRC)))
@@ -273,6 +274,8 @@ $(B)/rt/nvn/smaa_data.o: RTFLAGS += -I$(B)/inc -Ithird_party/smaa/Textures
 $(B)/rt/nvn/vulkan/fsr3_sdk.o: $(wildcard third_party/fsr3_sdk/api/include/*.h) \
     $(wildcard third_party/fsr3_sdk/api/include/vk/*.h) $(wildcard third_party/fsr3_sdk/upscalers/include/*.h)
 $(B)/rt/nvn/vulkan/xess_sdk.o: $(wildcard third_party/xess/include/*.h)
+# the LeiaSR weaver (Windows): Direct3D 11 interop and SEH (__try) around the SR runtime's C++ calls
+$(B)/rt/nvn/vulkan/leiasr.o: RTFLAGS += -fms-extensions
 
 $(B)/rt/%.o: runtime/%.cpp $(RT_HDRS)
 	@mkdir -p $(dir $@)
@@ -430,6 +433,7 @@ $(SMOO_HEAP_TEST): tests/smoo_heap_test.c runtime/hle/smoo_heap.c runtime/servic
 .PHONY: test-smoo-heap
 test-smoo-heap: $(SMOO_HEAP_TEST)
 	$(SMOO_HEAP_TEST)
+	$(SMOO_HEAP_TEST) 1.4.1
 
 # ssl's IPC trace (runtime/services/ssl.c, ODYSSEY_SSL_TRACE): tests/ssl_trace_test.c drives ISslService, ISslContext
 # and ISslConnection directly - the objects, what the commands set, the trace stub's handshake error, and (in a forked
@@ -465,6 +469,45 @@ $(FS_HOSTFS_TEST): tests/fs_hostfs_test.c runtime/services/fs.c runtime/ipc.c ru
 test-fs-hostfs: $(FS_HOSTFS_TEST)
 	$(FS_HOSTFS_TEST)
 endif
+
+# A mod's texts made for the other game version (runtime/romfs_read.c sarc_message_tags, #341): made-up archives; with
+# TAGS_ROMS="<1.0.0's romfs.bin> <1.4.1's>" the games' own texts too (read only)
+MESSAGE_TAGS_TEST := $(B)/test_message_tags$(if $(filter windows,$(PLATFORM)),.exe)
+$(MESSAGE_TAGS_TEST): tests/message_tags_test.c runtime/romfs_read.c runtime/romfs_read.h
+	@mkdir -p $(dir $@)
+	$(CC) -O1 -g -Wall -Wno-unused-function -Iruntime $(OSFLAGS) -fsanitize=undefined -fsanitize-trap=undefined -o $@ $<
+
+# What each frame shows while the frame rate changes (runtime/vrr_clock.h, VRR pacing); made-up times
+VRR_TEST := $(B)/test_vrr_clock$(if $(filter windows,$(PLATFORM)),.exe)
+$(VRR_TEST): tests/vrr_clock_test.c runtime/vrr_clock.h
+	@mkdir -p $(dir $@)
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -o $@ $< -lm
+.PHONY: test-vrr-clock
+test-vrr-clock: $(VRR_TEST)
+	$(VRR_TEST)
+
+# Game speed while the frame rate changes (runtime/gameplay_clock.h); made-up times
+CLOCK_TEST := $(B)/test_gameplay_clock$(if $(filter windows,$(PLATFORM)),.exe)
+$(CLOCK_TEST): tests/gameplay_clock_test.c runtime/gameplay_clock.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -Wall -o $@ $< -lm
+.PHONY: test-gameplay-clock
+test-gameplay-clock: $(CLOCK_TEST)
+	$(CLOCK_TEST)
+
+.PHONY: test-message-tags
+test-message-tags: $(MESSAGE_TAGS_TEST)
+	$(MESSAGE_TAGS_TEST) $(TAGS_ROMS)
+
+# The save writer's text table (runtime/hle/odyssey_save.c), against the game's own way written out in the test
+SAVE_TABLE_TEST := $(B)/test_save_table$(if $(filter windows,$(PLATFORM)),.exe)
+$(SAVE_TABLE_TEST): tests/save_table_test.c runtime/hle/odyssey_save.c runtime/hle.h runtime/rt.h runtime/cpu.h
+	@mkdir -p $(dir $@)
+	$(CC) -O1 -g -fno-strict-aliasing -Wall -Iruntime $(OSFLAGS) -fsanitize=undefined -fsanitize-trap=undefined -o $@ $< -lpthread
+
+.PHONY: test-save-table
+test-save-table: $(SAVE_TABLE_TEST)
+	$(SAVE_TABLE_TEST)
 
 # The account nickname setting (runtime/settings.c settings_player_name; the menu's Mods tab, Player name):
 # tests/settings_player_name_test.c includes settings.c itself (its read-once values started over between checks) -
@@ -672,9 +715,10 @@ endif
 # zip (no network), checks the pinned SHA-256s, a damaged or cut-short zip and an unpacked copy that isn't the release's
 # (refused, nothing half-installed, the installed copy untouched), and what the mods scan makes of the copy with the
 # switch on, with it off, and with a copy in mods/ winning over it. SMOO_ZIP=<the release's zip> (read-only): the mod's
-# GitHub release's SMOO-Plus-SR-1.0.0-recomp.zip. The real runtime files run; the app's parts they ask for are in the
+# GitHub release's zip for game 1.0.0; SMOO_ZIP141: the one for 1.4.1 (optional). The real runtime files run; the app's parts they ask for are in the
 # test, and the unpacking runs bsdtar (Windows: the system's own tar.exe, which is the one the app's extractor names).
 SMOO_ZIP ?=
+SMOO_ZIP141 ?=
 # Windows builds and runs these as test-win-native does (WIN_CC, WIN_TEST_RUN, WIN_TEST_LIBS: the build's own clang
 # and UCRT64 libs on a Windows host). WinHTTP is the transport there, and the unpacking is the system's
 # C:\Windows\System32\tar.exe - not one found on the PATH, this shell's being MSYS2's.
@@ -711,7 +755,7 @@ $(DOWNLOAD_HTTPS_TEST): tests/download_https_test.c runtime/updater.c runtime/do
 .PHONY: test-smoo-install
 test-smoo-install: $(SMOO_INSTALL_TEST) $(DOWNLOAD_HTTPS_TEST)
 	@test -n "$(SMOO_ZIP)" || test -n "$$SMOO_TEST_ZIP" || { echo "test-smoo-install: SMOO_ZIP=<the SMOO-Plus release's zip>"; exit 2; }
-	SMOO_TEST_ZIP="$${SMOO_TEST_ZIP:-$(SMOO_ZIP)}" $(SMOO_TEST_RUN) $(SMOO_INSTALL_TEST)
+	SMOO_TEST_ZIP="$${SMOO_TEST_ZIP:-$(SMOO_ZIP)}" SMOO_TEST_ZIP141="$${SMOO_TEST_ZIP141:-$(SMOO_ZIP141)}" $(SMOO_TEST_RUN) $(SMOO_INSTALL_TEST)
 	$(SMOO_TEST_RUN) $(DOWNLOAD_HTTPS_TEST)
 
 $(B)/rt/platform/windows_rc.o: runtime/platform/windows.rc runtime/platform/app.manifest docs/icon/icon.ico
@@ -817,6 +861,7 @@ dist:
 	mkdir -p "$(DIST)/lang" && cp runtime/ui/lang/*.txt "$(DIST)/lang/"  # (the menu's translations: runtime/ui/i18n.mm)
 	mkdir -p "$(DIST)/data/mods/smoo-plus" && cp data/mods/smoo-plus/*.json "$(DIST)/data/mods/smoo-plus/"  # (the code mods' manifests: runtime/codemod.c codemod_manifest_path)
 	mkdir -p "$(DIST)/fsr2" && cp third_party/fsr2/shaders/* third_party/fsr2/LICENSE.txt "$(DIST)/fsr2/"  # (FSR 2: runtime/nvn/vulkan/fsr2.c)
+	mkdir -p "$(DIST)/fsr31" && cp third_party/fsr31/shaders/* third_party/fsr31/LICENSE.txt "$(DIST)/fsr31/"  # (FSR 3.1: runtime/nvn/vulkan/fsr31.c)
 	cp build/upscalers/*.dll "$(DIST)/"  # (loaded only when chosen in the menu)
 	tools/dist_licenses.sh "$(DIST)"  # (every shipped component's licence and source: licenses/README.txt)
 	PATH="$(CURDIR)/build/deps-win/bin:$$PATH" ldd $(WIN_B)/SuperOdysseyRecomp.exe | awk '(/ucrt64/ || /deps-win/) && !/vulkan-1/ {print $$3}' | \
@@ -841,6 +886,23 @@ $(NSZ_TEST): tests/nsz_test.c runtime/nxpkg.c runtime/nxcrypto.c runtime/nxpkg.h
 .PHONY: test-nsz
 test-nsz: $(NSZ_TEST)
 	$(NSZ_TEST)
+
+# The .nup reader (runtime/nup.c, #324): tests/nup_test.py runs it on files the format's own tool packed.
+NUP_TEST := $(B)/test_nup$(if $(filter windows,$(PLATFORM)),.exe)
+$(NUP_TEST): tests/nup_test.c runtime/nup.c runtime/nup.h runtime/romfs_build.c runtime/romfs_build.h runtime/nxcrypto.c runtime/nxcrypto.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Wno-unused-function -Wno-format -Iruntime $(OSFLAGS) \
+		-o $@ tests/nup_test.c runtime/nup.c runtime/romfs_build.c runtime/nxcrypto.c -l:libzstd.a
+
+# The runtime's AVX-512 functions (runtime/wide512.c) against plain C versions of them: tests/wide512_test.c (skips
+# on a CPU without AVX-512).
+WIDE512_TEST := $(B)/test_wide512$(if $(filter windows,$(PLATFORM)),.exe)
+$(WIDE512_TEST): tests/wide512_test.c runtime/wide512.c runtime/wide512.h runtime/rt.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -g -Wall -Wextra -Iruntime $(OSFLAGS) -o $@ tests/wide512_test.c runtime/wide512.c
+.PHONY: test-wide512
+test-wide512: $(WIDE512_TEST)
+	$(WIDE512_TEST)
 
 # Temporal upscaler render-size tests (DLSS / FSR / XeSS scaling ratios and aspect ratio uniformity).
 TEMPORAL_SCALE_TEST := $(B)/test_temporal_scale$(if $(filter windows,$(PLATFORM)),.exe)

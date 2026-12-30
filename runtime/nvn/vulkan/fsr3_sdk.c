@@ -1,18 +1,31 @@
 // AMD's official Vulkan runtime, loaded optionally. SDK headers: third_party/fsr3_sdk.
+// Linux: AMD ships no runtime there. A library with the same API can stand in for FSR 4 (fsr4-vk,
+// github.com/Astyyyyy/fsr4-vk: amd_fidelityfx_upscaler_vk.so): ODYSSEY_FSR4_LIB=<its path>. Not shipped, no FSR 3.1
+// (fsr31.c has it) and no frame generation from it.
 #include "fsr3_sdk.h"
-#ifdef _WIN32
+#include "dlss_probe.h"
+#if defined(_WIN32) || defined(__linux__)
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+typedef void *HMODULE;
+#define __declspec(x)  // (ffx_api.h)
+#endif
 #include "../../../third_party/fsr3_sdk/api/include/vk/ffx_api_vk.h"
 #include "../../../third_party/fsr3_sdk/upscalers/include/ffx_upscale.h"
+#ifdef _WIN32
 #include "../../../third_party/fsr3_sdk/framegeneration/include/ffx_framegeneration.h"
 typedef struct VkQueueInfoFFXAPI VkQueueInfoFFXAPI;  // (the SDK header names it the C++ way)
 #include "../../../third_party/fsr3_sdk/framegeneration/include/vk/ffx_api_framegeneration_vk.h"
+#endif
 #include "../../settings.h"
 
 static struct {
@@ -22,18 +35,31 @@ static struct {
     PfnFfxQuery query;
     PfnFfxDispatch dispatch;
     PfnFfxConfigure configure;
-    ffxContext context;
     uint64_t version[2];
+    _Alignas(8) ffxContext context;  // (from here on: one eye's in stereo 3D, vk_fsr3_eye)
     bool ml, hdr;
     uint32_t w, h, ow, oh;  // (w / h: the largest render size the context takes - maxRenderSize; ow / oh: the output)
     uint32_t last_w, last_h;  // (the render size of the last frame dispatched)
 } fsr;
+void vk_fsr3_eye(int eye) {
+    static void *other;
+    static int now;
+    vk_eye_swap(&fsr.context, sizeof fsr - offsetof(__typeof__(fsr), context), eye, &other, &now);
+}
 static atomic_bool ready[2];
 
 bool vk_fsr3_available(void) { return atomic_load_explicit(&ready[0], memory_order_acquire); }
 bool vk_fsr4_available(void) { return atomic_load_explicit(&ready[1], memory_order_acquire); }
 
 void vk_fsr3_init(void) {
+#ifndef _WIN32
+    const char *lib = getenv("ODYSSEY_FSR4_LIB");
+    if (!lib || !*lib) return;
+    if (!g_vk.descriptor_buffer) { LOG("[fsr4] %s: this driver has no VK_EXT_descriptor_buffer\n", lib); return; }
+    fsr.loader = fsr.runtime = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+    if (!fsr.loader) { LOG("[fsr4] %s\n", dlerror()); return; }
+#define GetProcAddress dlsym
+#else
     wchar_t path[2048];
     DWORD len = GetModuleFileNameW(NULL, path, sizeof path / sizeof *path);
     if (!len || len >= sizeof path / sizeof *path) return;
@@ -45,6 +71,7 @@ void vk_fsr3_init(void) {
     wcscpy(name + 1, L"amd_fidelityfx_loader_vk.dll");
     fsr.loader = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!fsr.loader) { LOG("[fsr3] AMD Vulkan loader unavailable\n"); return; }
+#endif
     fsr.create = (void *)GetProcAddress(fsr.loader, "ffxCreateContext");
     fsr.destroy = (void *)GetProcAddress(fsr.loader, "ffxDestroyContext");
     fsr.query = (void *)GetProcAddress(fsr.loader, "ffxQuery");
@@ -138,6 +165,12 @@ bool vk_fsr3_dispatch(VkCommandBuffer cb, const Fsr3Frame *f) {
     if (!fsr.context) {
         struct ffxCreateBackendVKDesc backend = {.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK,
             .deviceContext = {g_vk.dev, g_vk.phys, vkGetDeviceProcAddr}};
+#ifndef _WIN32
+        // (fsr4-vk is written to the SDK before 2.4.0, which had another type number for the same description: both)
+        struct ffxCreateBackendVKDesc_DEPRECATED before = {.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED,
+            .vkDevice = g_vk.dev, .vkPhysicalDevice = g_vk.phys, .vkDeviceProcAddr = vkGetDeviceProcAddr};
+        backend.header.pNext = &before.header;
+#endif
         struct ffxOverrideVersion version = {.header = {FFX_API_DESC_TYPE_OVERRIDE_VERSION, &backend.header}, .versionId = fsr.version[ml]};
         struct ffxCreateContextDescUpscaleVersion api = {.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION, &version.header}, .version = FFX_UPSCALER_VERSION};
         struct ffxCreateContextDescUpscale desc = {.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE, ml ? &api.header : &version.header},
@@ -186,6 +219,7 @@ bool vk_fsr3_dispatch(VkCommandBuffer cb, const Fsr3Frame *f) {
     return true;
 }
 
+#ifdef _WIN32
 // ================================================================== frame generation
 // AMD's frame generation swapchain (amd_fidelityfx_framegeneration_vk.dll, next to the loader): it owns the real
 // swapchain and a presenter of its own (threads, and the queues device.c set aside: g_vk.fgq), and puts a generated
@@ -199,6 +233,8 @@ static struct {
     struct ffxQueryDescSwapchainReplacementFunctionsVK fn;
     uint32_t dw, dh, rw, rh;            // the frame generation context's display / max render size
     uint64_t id, prepared;              // this frame's ID; the last one prepared (+1: 0 = none)
+    VkImage plain;                      // the window's picture without the HUD and overlays (vk_fg_plain), of frame plain_id (+1)
+    uint64_t plain_id;
     uint64_t st_t0, st_id0, st_shown0, st_gen0, st_gen;  // ([fg] stats: from the swapchain's start)
     bool failed;
 } fg;
@@ -213,6 +249,7 @@ bool vk_fg_wanted(void) {
     // (not with the 90 / 120 FPS modes or 120 FPS interpolation: those make the extra frames themselves)
     bool want = e >= 0 ? e : g_settings.frame_gen == FG_FSR && !g_settings.temporal_off && settings_game_hz() == 60 &&
                              !g_settings.frame_interp;
+    if (g_settings.stereo_mode > STEREO_OFF && g_settings.stereo_mode < STEREO_COUNT) return false;  // (two pictures in one)
     return want && !fg.failed && fsr.loader && fsr.configure && g_vk.fgfam[0] != UINT32_MAX && g_vk.fgfam[1] != UINT32_MAX;
 }
 bool vk_fg_active(void) { return fg.sc_ctx != NULL; }
@@ -292,9 +329,50 @@ void vk_fg_set_hdr_metadata(VkSwapchainKHR sc, const VkHdrMetadataEXT *meta) {
     if (fg.fn.pOutSetHdrMetadataEXT) fg.fn.pOutSetHdrMetadataEXT(g_vk.dev, 1, &sc, meta);
 }
 
+// ODYSSEY_FG_SHOT=<n> (tests): the n-th generated frame, as made -> build/fg_shot.png
+static struct { long n; VkBuffer buf; VmaAllocation mem; VmaAllocationInfo info; uint32_t w, h; uint64_t at; bool taken; } fg_shot = {-1};
+static void fg_shot_copy(const ffxDispatchDescFrameGeneration *p) {
+    if (fg_shot.n < 0) { const char *e = getenv("ODYSSEY_FG_SHOT"); fg_shot.n = e ? atol(e) : 0; }
+    if (!fg_shot.n || --fg_shot.n) return;
+    uint32_t w = p->outputs[0].description.width, h = p->outputs[0].description.height;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)w * h * 4, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &fg_shot.buf, &fg_shot.mem, &fg_shot.info) != VK_SUCCESS) return;
+    VkImage img = (VkImage)(uintptr_t)p->outputs[0].resource;
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(p->commandList, &d);
+    VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+    vkCmdCopyImageToBuffer(p->commandList, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fg_shot.buf, 1, &c);
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    vkCmdPipelineBarrier2(p->commandList, &d);
+    fg_shot.w = w, fg_shot.h = h, fg_shot.at = fg.id, fg_shot.taken = true;
+}
+static void fg_shot_save(void) {  // (a few presents later: the copy is done)
+    if (!fg_shot.taken || fg.id < fg_shot.at + 8) return;
+    fg_shot.taken = false;
+    uint8_t *px = fg_shot.info.pMappedData;
+    bool bgr = g_vk.sc_format == VK_FORMAT_B8G8R8A8_UNORM;
+    for (uint64_t i = 0; i < (uint64_t)fg_shot.w * fg_shot.h; i++) {
+        if (bgr) { uint8_t t = px[i * 4]; px[i * 4] = px[i * 4 + 2]; px[i * 4 + 2] = t; }
+        px[i * 4 + 3] = 255;
+    }
+    vk_save_png("build/fg_shot.png", px, fg_shot.w, fg_shot.h);
+    LOG("[fg] generated frame %llu saved: build/fg_shot.png\n", (unsigned long long)fg_shot.at);
+}
+
 static ffxReturnCode_t fg_generate(ffxDispatchDescFrameGeneration *p, void *user) {
     (void)user;
-    return fg.fg_ctx ? fsr.dispatch(&fg.fg_ctx, &p->header) : FFX_API_RETURN_ERROR;
+    if (!fg.fg_ctx) return FFX_API_RETURN_ERROR;
+    ffxReturnCode_t r = fsr.dispatch(&fg.fg_ctx, &p->header);
+    if (!r) fg_shot_copy(p);
+    return r;
 }
 
 static void fg_configure(bool on) {
@@ -302,6 +380,7 @@ static void fg_configure(bool on) {
     struct ffxConfigureDescFrameGeneration c = {.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION,
         .swapChain = (void *)fg.sc, .frameGenerationCallback = fg_generate, .frameGenerationEnabled = on,
         .allowAsyncWorkloads = false, .generationRect = {0, 0, (int)fg.dw, (int)fg.dh}, .frameID = fg.id};
+    if (fg.plain && fg.plain_id == fg.id + 1) c.HUDLessColor = resource(fg.plain, g_vk.sc_format, fg.dw, fg.dh, false);
     ffxReturnCode_t r = fsr.configure(&fg.fg_ctx, &c.header);
     static int nlog;
     if (r && nlog++ < 5) LOG("[fg] configure failed: %u\n", r);
@@ -346,10 +425,30 @@ void vk_fg_prepare(VkCommandBuffer cb, const FgFrame *f) {
     fg.prepared = fg.id + 1;
 }
 
+// (exec.c fg_keep_plain, once a frame, after vk_fg_prepare) the picture the HUD and the overlays then go over. It is left
+// ready to be read; the next frame's draw into it comes after AMD's work on the same queue. ODYSSEY_FG_PLAIN=0: as before.
+void vk_fg_plain(VkCommandBuffer cb, VkImage image) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ODYSSEY_FG_PLAIN"); on = !e || atoi(e) != 0; }
+    if (!on) return;
+    fg.plain = image, fg.plain_id = fg.id + 1;
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL, .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &d);
+}
+
 VkResult vk_fg_present(VkQueue q, const VkPresentInfoKHR *pi) {
-    if (fg.prepared != fg.id + 1) fg_configure(false);  // (no depth / motion for this frame: shown as it is)
+    // (no depth / motion for this frame: shown as it is. Else once more, now with the picture without the HUD)
+    if (fg.prepared != fg.id + 1) fg_configure(false);
+    else if (fg.plain_id == fg.id + 1) fg_configure(true);
     VkResult r = fg.fn.pOutQueuePresentKHR(q, pi);
     fg.id++;
+    fg_shot_save();
     fg.st_gen += fg.prepared == fg.id;  // (frames presented with generation on)
     uint64_t now = plat_now_ns();
     if (!fg.st_t0) fg.st_t0 = now, fg.st_id0 = fg.id, fg.st_gen0 = fg.st_gen;
@@ -362,4 +461,5 @@ VkResult vk_fg_present(VkQueue q, const VkPresentInfoKHR *pi) {
     }
     return r;
 }
+#endif
 #endif
