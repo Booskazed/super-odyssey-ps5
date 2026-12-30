@@ -119,6 +119,9 @@ bash ps5/tools/build-title.sh $title "${console_sources[@]}" runtime/platform/ma
 # and fills, the preparation's index and pipeline seed (nvn/vulkan/exec.c, device.c)
 cp third_party/imgui/misc/fonts/Roboto-Medium.ttf runtime/nvn/vulkan/known_programs.txt data/pipeline-seed.bin.zst \
     data/shader-variants.bin data/shader-fills.bin data/prep-index.bin ps5/dist/$title/PPSA90310/
+# The menu's translations (runtime/ui/i18n.mm)
+rm -rf -- "ps5/dist/$title/PPSA90310/lang"
+cp -r runtime/ui/lang "ps5/dist/$title/PPSA90310/lang"
 # FSR 2's shaders, compiled when it is first used (nvn/vulkan/fsr2.c)
 rm -rf -- "ps5/dist/$title/PPSA90310/fsr2"
 cp -r third_party/fsr2/shaders "ps5/dist/$title/PPSA90310/fsr2"

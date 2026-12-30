@@ -174,10 +174,17 @@ jobs:
         working-directory: odyssey
         run: |
           PS5_GAMECODE=console bash ps5/tools/build-odyssey.sh
-          bash ps5/tools/package-odyssey-release.sh "0.3.0-stalls-${GITHUB_SHA::8}"
+          bash ps5/tools/package-odyssey-release.sh "0.3.0-pc170-${GITHUB_SHA::8}"
           sha256sum ps5/dist/odyssey-console/PPSA90310/eboot.bin
+          # (what the addresses of a crash report in log.txt are: runtime/platform/ps5.c print_frames)
+          llvm-nm-18 -n --defined-only build/ps5/odyssey-console/llvm-pie.elf | gzip -9 > build/ps5/symbols.txt.gz
       - uses: actions/upload-artifact@v4
         with:
           name: SuperOdyssey-PS5-${{ github.sha }}
           path: odyssey/build/ps5/releases/*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: symbols-${{ github.sha }}
+          path: odyssey/build/ps5/symbols.txt.gz
           if-no-files-found: error

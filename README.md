@@ -16,6 +16,21 @@ locked 60 fps, or 120 fps with AMD FSR frame generation**, DualSense controls an
 > **Made with AI.** Like the projects it builds on, the PS5 port's code was written by Claude (Anthropic's AI model,
 > through Claude Code), directed and tested on a real PS5 by the port's maintainer.
 
+## This branch
+
+[MooBooMaboo's port](https://github.com/MooBooMaboo/super-odyssey-ps5) at 0.3.0, with version 1.7.0 of the desktop recomp
+merged in and, on the PS5 side:
+
+- **Long sessions:** the game ended by itself after an hour or so of changing places (every thread it had ever started kept
+  its place, and there are 256). A new thread now takes the place of one that ended.
+- **Shaders ready before the game starts:** the first start prepares the game's shaders on the console (a few minutes, with
+  the progress on the screen, once; Circle skips it), so a place seen for the first time doesn't compile them while you play.
+  What the preparation and the play make is kept in one file, read at the next start.
+- **FSR 3.1 with HDR:** it was left out as soon as the picture was HDR.
+- **The game's threads in their order:** the picture's and the sound's ahead of the work in the background.
+- **A log that stays:** `/data/odyssey/log.txt` (and the five sessions' before it), with the reason and the calls when the
+  game stops.
+
 ## How it runs on PS5
 
 - **4K from 1440p at a locked 60 fps**, with AMD FSR 3.1 rebuilding the 4K picture from a 1440p render. Measured on a
@@ -52,7 +67,7 @@ second, so motion does not get smoother.
 | AMD FSR 2, FSR 3.1 Native AA, native 4K | ⚠️ in the menu, not tested for a steady 60 fps |
 | Game videos (door loads, help videos, world map) | ✅ |
 | Settings menu | ✅ touchpad click, or Create + Options |
-| First visit to a place | ⚠️ short stutter while its shaders compile; cached for later |
+| First visit to a place | its shaders are prepared on the first start |
 | Save files round trip | not yet verified |
 | Later kingdoms | not yet played through |
 | Release that builds the game code on the console | ✅ about 5 minutes on the first start, 60 fps |
