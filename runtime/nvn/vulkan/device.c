@@ -3532,8 +3532,17 @@ void vk_exit_now(void) {
 // Savage Wind PS5 port's (bizkut). Main thread, nothing else presenting.
 int sceSystemServiceHideSplashScreen(void);
 
-// A grey level (0..1) as one texel of the window image's format; false: a format the text isn't drawn in
+// A grey level (0..1) as the window takes it: an HDR10 one's numbers are light (PQ), where 1 is 10,000 nits - as bright as
+// the television goes. The HUD's white there: 203 nits.
+static float grey_level(float v) {
+    if (!g_vk.sc_hdr) return v;
+    float y = powf(powf(v, 2.2f) * 203 / 10000, 0.1593017578125f);
+    return powf((0.8359375f + 18.8515625f * y) / (1 + 18.6875f * y), 78.84375f);
+}
+
+// One as one texel of the window image's format; false: a format the text isn't drawn in
 static bool grey_texel(VkFormat f, float v, uint32_t *out) {
+    v = grey_level(v);
     switch (f) {
     case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R8G8B8A8_UNORM:
     case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A8B8G8R8_SRGB_PACK32: {
@@ -3602,8 +3611,9 @@ void vk_present_progress(float done, const char *const lines[4]) {
                                                       {{{x, y}, {(uint32_t)(fill > 0 ? fill : 0), (uint32_t)bh}}, 0.85f}};
     for (int i = 0; i < 3 && done >= 0; i++) {
         if (!parts[i].r.extent.width) continue;
+        float c = grey_level(parts[i].c);
         VkClearAttachment a = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
-                               .clearValue.color.float32 = {parts[i].c, parts[i].c, parts[i].c, 1}};
+                               .clearValue.color.float32 = {c, c, c, 1}};
         VkClearRect cr = {parts[i].r, 0, 1};
         vkCmdClearAttachments(cb, 1, &a, 1, &cr);
     }
@@ -3616,6 +3626,12 @@ void vk_present_progress(float done, const char *const lines[4]) {
         LOG("[ps5] progress screen up (%dx%d, format %d), launch picture hidden (%#x)\n", w, h, g_vk.sc_format,
             (unsigned)sceSystemServiceHideSplashScreen());
     }
+}
+
+// FSR 3.1's passes for the HDR picture (fsr31.c), built before the game's first one asks for them
+static void fsr31_hdr_begin(void) {
+    extern void vk_fsr31_begin_hdr(void);
+    if (g_vk.sc_hdr && g_settings.temporal_backend == TEMPORAL_FSR3 && vk_temporal_enabled()) vk_fsr31_begin_hdr();
 }
 #endif
 
@@ -3697,7 +3713,12 @@ void ui_window_init(void) {
         if (prep_due_at_start && !getenv("ODYSSEY_PREWARM_BEFORE_PREP")) {
             prewarm_held = true;
             LOG("[vk] warm-up held: a shader preparation is due (it runs if the game goes on in this process)\n");
-        } else vk_pipeline_prewarm(!recovering_pipeline_cache);
+        } else {
+#ifdef __PROSPERO__
+            fsr31_hdr_begin();
+#endif
+            vk_pipeline_prewarm(!recovering_pipeline_cache);
+        }
     }
     vk_start_ok();
 }
@@ -4078,11 +4099,10 @@ void vk_prepare_forget(void) {  // (exec.c pbin_init: there are no saved librari
     remove(PREPARED_MARK);
     remove(PREPARING_NEXT);
 }
-void vk_prepare_warmup(void) {  // (the warm-up that waited for it: ui_window_init)
-    extern void vk_fsr31_begin_hdr(void);  // (fsr31.c)
-    if (g_vk.sc_hdr && g_settings.temporal_backend == TEMPORAL_FSR3 && vk_temporal_enabled()) vk_fsr31_begin_hdr();
+void vk_prepare_warmup(void) {  // (what waited for it: ui_window_init)
     if (!prewarm_held) return;
     prewarm_held = false;
+    fsr31_hdr_begin();
     vk_pipeline_prewarm(!recovering_pipeline_cache);
 }
 #endif
