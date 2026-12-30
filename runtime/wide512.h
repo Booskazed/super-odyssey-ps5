@@ -11,7 +11,7 @@
 
 typedef struct { uint64_t lo, hi; } Wide128;
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(__PROSPERO__)  // (the PS5's CPU has no AVX-512, and its compiler no names for it)
 extern int g_wide512;  // -1: not looked at yet, 0: off, 1: on
 bool wide512_init(void);
 static inline bool wide512_on(void) { return g_wide512 > 0 || (g_wide512 < 0 && wide512_init()); }

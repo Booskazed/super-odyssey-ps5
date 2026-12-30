@@ -50,7 +50,7 @@ bool vk_fsr3_available(void);
 void vk_fsr3_release(void);
 static inline void vk_fsr3_eye(int eye) { (void)eye; }  // (stereo 3D: one history for both eyes)
 bool vk_fsr3_dispatch(VkCommandBuffer cb, const Fsr3Frame *frame);
-static inline bool vk_fsr4_available(void) { return false; }  // (a Windows DLL)
+bool vk_fsr4_available(void);  // (never: a Windows DLL - runtime/ps5/odyssey_unavailable.c, for the menu's C++ too)
 static inline bool vk_fg_active(void) { return false; }  // (no swapchain of AMD's: device.c fg_make)
 static inline void vk_fg_wait(void) {}
 #else  // (AMD's runtimes are Windows DLLs: elsewhere FSR 3.1 / 4 and frame generation are never available)

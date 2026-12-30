@@ -136,7 +136,7 @@ Settings g_settings = {
     .aniso = ANISO_GAME,  // (the game's own level, as on the Switch - owner 2026-11-16: the defaults look as the original)
     .frame_rate = FPS_60,
 #ifdef __PROSPERO__
-    .shader_preload = true,   // (no separate shader preparation here - main_ps5.c - so an area's known shaders are built as it loads)
+    .shader_preload = true,   // (an area's known shaders are readied as it loads: from what the preparation made - main_ps5.c shaders_run)
 #else
     .shader_preload = false,  // (it costs a lot of memory: nvn/vulkan/exec.c preload_room)
 #endif

@@ -1,7 +1,7 @@
 // AVX-512 paths for hot loops in the runtime: see wide512.h.
 #include "wide512.h"
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(__PROSPERO__)
 #include <immintrin.h>
 #include <stdlib.h>
 #include <string.h>
