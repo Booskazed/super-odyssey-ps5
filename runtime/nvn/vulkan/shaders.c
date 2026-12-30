@@ -149,14 +149,36 @@ static PackEnt *pk_find(uint64_t key) {  // (pk_lock)
     return NULL;
 }
 
-static void pk_scan(void) {  // (pk_lock) records added since the last look (whole ones only: a write in progress waits)
 #ifdef __PROSPERO__
-    // PS5: one process, what it adds is indexed as it is written (cache_store_at). The file's headers are read once, not
-    // the new ones at every shader not in it - opened twice for each one, every other thread waiting on pk_lock.
+// PS5: one process, what it adds is indexed as it is written (cache_store_at). The file's headers are read once, not the
+// new ones at every shader not in it - opened twice for each one, every other thread waiting on pk_lock.
+static bool pk_cut;  // (the file ends in a record cut short: the console was switched off as it was written)
+static void pk_scan(void) {  // (pk_lock)
     static bool read_once;
     if (read_once) return;
     read_once = true;
-#endif
+    uint64_t t0 = plat_now_ns(), off = 0;
+    int fd = open(PACK_PATH, O_RDONLY);
+    struct stat st;
+    if (fd < 0) return;
+    if (fstat(fd, &st) == 0) {
+        uint64_t size = (uint64_t)st.st_size;
+        ssize_t got = 0;
+        PackRec r;
+        while (off + sizeof r <= size && (got = pread(fd, &r, sizeof r, (off_t)off)) == (ssize_t)sizeof r &&
+               r.magic == 0x314B5053 /* SPK1 */ && r.packed && r.words && off + sizeof r + r.packed <= size) {
+            pk_put(r.key, off + sizeof r, r.packed, r.words);
+            off += sizeof r + r.packed;
+        }
+        pk_scanned = off;
+        pk_cut = off < size && (off + sizeof r > size || got == (ssize_t)sizeof r);  // (not where reading failed)
+        LOG("[shader] %s: %u modules, %llu MB, read in %.0f ms%s\n", PACK_PATH, pk_n, (unsigned long long)(size >> 20),
+            (plat_now_ns() - t0) / 1e6, pk_cut ? " (its end cut short)" : "");
+    }
+    close(fd);
+}
+#else
+static void pk_scan(void) {  // (pk_lock) records added since the last look (whole ones only: a write in progress waits)
 #ifdef _WIN32
     struct _stat64 st;
     if (_stat64(PACK_PATH, &st) != 0 || (uint64_t)st.st_size <= pk_scanned) return;
@@ -180,6 +202,7 @@ static void pk_scan(void) {  // (pk_lock) records added since the last look (who
     pk_scanned = off;
     fclose(f);
 }
+#endif
 
 static PackEnt pk_lookup(uint64_t h) {
     pthread_mutex_lock(&pk_lock);
@@ -332,12 +355,16 @@ static void cache_store_at(uint64_t h, const uint32_t *spv, size_t nwords, int l
 #else
     if (pk_out < 0) { mkdir("cache", 0755); pk_out = open(PACK_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644); }
 #ifdef __PROSPERO__
+    // (a record cut short - the console switched off, no room left - goes before the next is written: behind it, no later
+    // start would find that one or any after it)
     pk_scan();  // (what the file held before this one)
+    if (pk_out >= 0 && pk_cut) ftruncate(pk_out, (off_t)pk_scanned), pk_cut = false;
+    off_t at = pk_out >= 0 ? lseek(pk_out, 0, SEEK_END) : -1;  // (one writer, under pk_lock: this record's place)
 #endif
     if (pk_out >= 0) ok = write(pk_out, buf, total) == (ssize_t)total;
 #ifdef __PROSPERO__
-    off_t end = ok ? lseek(pk_out, 0, SEEK_END) : 0;  // (one writer, under pk_lock: the end is this record's)
-    if (end >= (off_t)total) pk_put(h, (uint64_t)end - total + sizeof(PackRec), (uint32_t)packed, (uint32_t)nwords);
+    if (ok && at >= 0) pk_put(h, (uint64_t)at + sizeof(PackRec), (uint32_t)packed, (uint32_t)nwords);
+    else if (at >= 0) ftruncate(pk_out, at);
 #endif
 #endif
     pthread_mutex_unlock(&pk_lock);
