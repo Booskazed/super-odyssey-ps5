@@ -211,10 +211,12 @@ static std::map<U, std::string> odyssey_wrappers(const std::string &build)
     using namespace odyssey;
     if (build == MAIN_100)
         return {{0x7000aeee10, "odyssey_coop_find_glyph"}, {0x70001ee25c, "odyssey_coop_set_tutorial"},
-                {0x70008b3820, "odyssey_coop_set_pane"}};
+                {0x70008b3820, "odyssey_coop_set_pane"}, {0x7000a32c94, "odyssey_save_try_add"},
+                {0x7000a32e9c, "odyssey_save_calc_index"}, {0x7000551a9c, "odyssey_demo_cancel"}};
     if (build == MAIN_141)
         return {{0x70008e2b6c, "odyssey_coop_find_glyph"}, {0x70001cd6e0, "odyssey_coop_set_tutorial"},
-                {0x70006314e0, "odyssey_coop_set_pane"}};
+                {0x70006314e0, "odyssey_coop_set_pane"}, {0x70007b9a30, "odyssey_save_try_add"},
+                {0x70007b9bc0, "odyssey_save_calc_index"}, {0x70004f5e20, "odyssey_demo_cancel"}};
     return {};
 }
 
@@ -223,7 +225,8 @@ static std::map<U, std::string> odyssey_hle(const std::string &build)
     if (build == odyssey::MAIN_141)
         return {{0x700097bfa0, "_ZN4sead6system4HaltEv"},
                 {0x70004dba00, "_ZN14GameDataHolder44readFromSaveDataBufferCommonFileOnlyLanguageEv"},
-                {0x70000c1310, "_ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE"}};
+                {0x70000c1310, "_ZNK18ProjectCameraInput14calcInputStickEPN4sead7Vector2IfEE"},
+                {0x700067d9d0, "_ZN2al17HitSensorDirector7executeEv"}};
     return {};
 }
 #endif

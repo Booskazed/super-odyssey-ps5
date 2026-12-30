@@ -222,7 +222,9 @@ static long long memory_low_mb(void) {
 }
 
 static void cpu_features(char *out, size_t n) {
-#if defined(__x86_64__)
+#if defined(__PROSPERO__)
+    snprintf(out, n, "AVX2 yes, FMA yes, BMI2 yes, AVX yes, SSE4.2 yes");  // (every PS5's)
+#elif defined(__x86_64__)
     __builtin_cpu_init();
     snprintf(out, n, "AVX2 %s, FMA %s, BMI2 %s, AVX %s, SSE4.2 %s", __builtin_cpu_supports("avx2") ? "yes" : "no",
              __builtin_cpu_supports("fma") ? "yes" : "no", __builtin_cpu_supports("bmi2") ? "yes" : "no",

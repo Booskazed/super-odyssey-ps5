@@ -24,3 +24,7 @@ bool vk_fsr31_available(void);
 bool vk_fsr31_dispatch(VkCommandBuffer cb, const Fsr2Frame *f);
 void vk_fsr31_release(void);
 void vk_fsr31_eye(int eye);
+#ifdef __PROSPERO__  // (there for the HDR picture only: dlss_probe.c)
+bool vk_fsr31_hdr_available(void);
+void vk_fsr31_begin_hdr(void);
+#endif

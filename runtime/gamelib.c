@@ -37,7 +37,7 @@ int gamelib_cpu_level(void) {
                                                                                                                : GAMELIB_CPU_V3;
         return level;
     }
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(__PROSPERO__)
     __builtin_cpu_init();
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi2")) level = GAMELIB_CPU_V3;
     else if (__builtin_cpu_supports("avx") && __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt")) level = GAMELIB_CPU_AVX;

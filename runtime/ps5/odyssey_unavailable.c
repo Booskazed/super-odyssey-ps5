@@ -11,6 +11,7 @@
 #include "../download.h"
 #include "../updater.h"
 #include <string.h>
+#include "../nvn/vulkan/vk.h"
 #include "../rt.h"
 
 // ---- Discord, the updater, downloads, other controllers
@@ -41,6 +42,22 @@ bool download_https_file(const char *url, const char *path, uint64_t limit, Down
     if (why && cap) snprintf(why, cap, "no downloads on the PS5");
     return false;
 }
+// ---- the preparation's window (runtime/ui/prep_window.mm: a process of its own): runtime/platform/main_ps5.c shows it here
+void prep_window_draw(SDL_Renderer *r, const char *phase, int done, int total, float sec) {
+    (void)r, (void)phase, (void)done, (void)total, (void)sec;
+}
+void prep_window_close(void) {}
+
+// ---- glasses-free 3D screens (nvn/vulkan/leiasr.c, leiasr_linux.c)
+bool vk_leiasr_available(void) { return false; }
+const char *vk_leiasr_status(void) { return ""; }
+bool vk_leiasr_compose(VkCommandBuffer cb, VkImageView left, const float lpv[8], VkImageView right, const float rpv[8],
+                       float vx, float vy, float vw, float vh) {
+    (void)cb, (void)left, (void)lpv, (void)right, (void)rpv, (void)vx, (void)vy, (void)vw, (void)vh;
+    return false;
+}
+void vk_leiasr_after_present(void) {}
+
 void xinput_fallback_start(void) {}
 void switch2_start(void) {}
 int switch2_owns(uint32_t sdl_id) { (void)sdl_id; return 0; }

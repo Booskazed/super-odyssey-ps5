@@ -1,0 +1,83 @@
+# Temporary: the runtime's sources and small libraries alone, to see errors before the long jobs of ps5.yml end
+name: check
+on:
+  push:
+    branches: ['check/**']
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: odyssey
+      - uses: actions/cache@v4
+        with:
+          path: |
+            odyssey/.deps/ps5/shaderc
+            odyssey/.deps/ps5/zstd
+            odyssey/.deps/ps5/ffmpeg
+            odyssey/.deps/ps5/downloads
+          key: check-libs-1
+      - name: Packages and SDK
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends clang-18 lld-18 llvm-18-dev libclang-rt-18-dev cmake \
+            ninja-build unzip wget rsync zlib1g-dev python3-pip
+          git init -q forever/PS5_PayloadSDK
+          git -C forever/PS5_PayloadSDK fetch -q --depth 1 https://github.com/bizkut/ps5-forever-sdk fdb2763789a50a4fcc9a98dcae13f5e336c6a1ee
+          git init -q mesa
+          git -C mesa fetch -q --depth 1 https://github.com/bizkut/ps5-forever-mesa f10c4bac9b71c45a4c794ecc3c227eb6f6a56361
+          git -C mesa checkout -q FETCH_HEAD -- include
+          {
+            echo "LLVM_CONFIG=/usr/bin/llvm-config-18"
+            echo "PS5_CLANG=/usr/bin/clang-18"
+            echo "PYTHON=/usr/bin/python3"
+            echo "PS5_FFMPEG_JOBS=$(nproc)"
+            echo "JOBS=$(nproc)"
+          } >> "$GITHUB_ENV"
+      - name: zstd
+        working-directory: odyssey
+        run: bash ps5/tools/build-zstd-ps5.sh
+      - name: FFmpeg
+        working-directory: odyssey
+        run: bash ps5/tools/setup-ffmpeg.sh
+      - name: Capstone
+        working-directory: odyssey
+        run: bash ps5/tools/build-capstone-ps5.sh
+      - name: shaderc
+        working-directory: odyssey
+        run: bash ps5/tools/build-shaderc.sh
+      - name: Runtime sources (the link has no driver here and is expected to fail)
+        working-directory: odyssey
+        run: |
+          mkdir -p .deps/ps5/radv build/ps5/gamecode
+          cp -r "$GITHUB_WORKSPACE/mesa/include" .deps/ps5/radv/include
+          ar rcs .deps/ps5/radv/libvulkan_radeon.ps5.a
+          ar rcs build/ps5/gamecode/libgamecode.a
+          bash ps5/tools/build-odyssey.sh > log.txt 2>&1 || true
+          echo "=== errors"
+          grep -nE 'error:|^FAIL|missing' log.txt | sort -u -k2 | sort -n | head -250 || true
+          echo "=== warnings"
+          grep -nE 'warning:' log.txt | grep -vE 'third_party|unused-(variable|but)' | head -60 || true
+          echo "=== end of the log"
+          tail -12 log.txt
+          ls build/ps5/odyssey-rt/obj | wc -l
+          echo "=== names nothing defines"
+          sdk=$(bash ps5/tools/setup-deps.sh)
+          cd build/ps5/odyssey-rt
+          ar rcs all.a obj/*.o
+          nm=llvm-nm-18
+          $nm --defined-only -g --format=just-symbols all.a 2>/dev/null | sort -u > def.txt
+          $nm -u --format=just-symbols all.a 2>/dev/null | sort -u > und.txt
+          for f in $(find "$sdk/target" -name '*.a'); do $nm --defined-only -g --format=just-symbols "$f" 2>/dev/null; done > lib.txt
+          for f in $(find "$sdk/target" -name '*.so'); do $nm -D --defined-only -g --format=just-symbols "$f" 2>/dev/null; done >> lib.txt
+          for f in ../../../.deps/ps5/*/lib/*.a ../../../.deps/ps5/*/*/lib/*.a; do [ -f "$f" ] && $nm --defined-only -g --format=just-symbols "$f" 2>/dev/null; done >> lib.txt || true
+          sort -u def.txt lib.txt > all.txt
+          comm -23 und.txt all.txt | grep -vE '^(vk[A-Z]|__real_|__start_|__stop_)' | head -150 || true
+          test -s def.txt
